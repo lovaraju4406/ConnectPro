@@ -1,12 +1,19 @@
+// server/routes/notifications.js
 const express = require('express');
 const router = express.Router();
 const Notification = require('../models/Notification');
+const { markAsRead, markAllAsRead, getUnreadCount } = require('../services/notificationService');
 
-// Get all notifications for a user
+// Get all notifications for a user with pagination
 router.get('/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
-    const { page = 1, limit = 20, unreadOnly = false } = req.query;
+    const { 
+      page = 1, 
+      limit = 20, 
+      unreadOnly = false,
+      type 
+    } = req.query;
 
     const query = { userId };
     
@@ -14,21 +21,28 @@ router.get('/:userId', async (req, res) => {
       query.isRead = false;
     }
 
+    if (type) {
+      query.type = type;
+    }
+
     const skip = (parseInt(page) - 1) * parseInt(limit);
 
-    const notifications = await Notification.find(query)
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(parseInt(limit))
-      .lean();
-
-    const total = await Notification.countDocuments(query);
+    const [notifications, total, unreadCount] = await Promise.all([
+      Notification.find(query)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(parseInt(limit))
+        .lean(),
+      Notification.countDocuments(query),
+      getUnreadCount(userId)
+    ]);
 
     res.json({
       notifications,
       currentPage: parseInt(page),
       totalPages: Math.ceil(total / parseInt(limit)),
-      totalNotifications: total
+      totalNotifications: total,
+      unreadCount
     });
   } catch (error) {
     console.error('Error fetching notifications:', error);
@@ -36,16 +50,11 @@ router.get('/:userId', async (req, res) => {
   }
 });
 
-// Get unread notification count
+// Get unread notification count only
 router.get('/:userId/unread/count', async (req, res) => {
   try {
     const { userId } = req.params;
-
-    const count = await Notification.countDocuments({
-      userId,
-      isRead: false
-    });
-
+    const count = await getUnreadCount(userId);
     res.json({ count });
   } catch (error) {
     console.error('Error fetching unread count:', error);
@@ -53,58 +62,55 @@ router.get('/:userId/unread/count', async (req, res) => {
   }
 });
 
-// Mark a notification as read
-router.put('/:notificationId/read', async (req, res) => {
+// Mark a single notification as read
+router.put('/:id/read', async (req, res) => {
   try {
-    const { notificationId } = req.params;
-
-    const notification = await Notification.findByIdAndUpdate(
-      notificationId,
-      {
-        isRead: true,
-        readAt: new Date()
-      },
-      { new: true }
-    );
+    const { id } = req.params;
+    
+    const notification = await markAsRead(id);
 
     if (!notification) {
       return res.status(404).json({ error: 'Notification not found' });
     }
 
-    res.json(notification);
+    res.json({
+      success: true,
+      notification
+    });
   } catch (error) {
     console.error('Error marking notification as read:', error);
     res.status(500).json({ error: 'Failed to mark notification as read' });
   }
 });
 
-// Mark all notifications as read
-router.put('/:userId/read-all', async (req, res) => {
+// Mark all notifications as read for a user
+router.put('/read-all/:userId', async (req, res) => {
   try {
     const { userId } = req.params;
+    
+    const success = await markAllAsRead(userId);
 
-    await Notification.updateMany(
-      { userId, isRead: false },
-      {
-        isRead: true,
-        readAt: new Date()
-      }
-    );
+    if (!success) {
+      return res.status(500).json({ error: 'Failed to mark all as read' });
+    }
 
-    res.json({ message: 'All notifications marked as read' });
+    res.json({
+      success: true,
+      message: 'All notifications marked as read'
+    });
   } catch (error) {
     console.error('Error marking all notifications as read:', error);
     res.status(500).json({ error: 'Failed to mark all notifications as read' });
   }
 });
 
-// Delete a notification
-router.delete('/:notificationId', async (req, res) => {
+// Delete a specific notification
+router.delete('/:id', async (req, res) => {
   try {
-    const { notificationId } = req.params;
+    const { id } = req.params;
     const { userId } = req.query;
 
-    const notification = await Notification.findById(notificationId);
+    const notification = await Notification.findById(id);
 
     if (!notification) {
       return res.status(404).json({ error: 'Notification not found' });
@@ -115,9 +121,12 @@ router.delete('/:notificationId', async (req, res) => {
       return res.status(403).json({ error: 'Unauthorized to delete this notification' });
     }
 
-    await Notification.findByIdAndDelete(notificationId);
+    await Notification.findByIdAndDelete(id);
 
-    res.json({ message: 'Notification deleted successfully' });
+    res.json({ 
+      success: true,
+      message: 'Notification deleted successfully' 
+    });
   } catch (error) {
     console.error('Error deleting notification:', error);
     res.status(500).json({ error: 'Failed to delete notification' });
@@ -131,7 +140,10 @@ router.delete('/user/:userId/all', async (req, res) => {
 
     await Notification.deleteMany({ userId });
 
-    res.json({ message: 'All notifications deleted successfully' });
+    res.json({ 
+      success: true,
+      message: 'All notifications deleted successfully' 
+    });
   } catch (error) {
     console.error('Error deleting all notifications:', error);
     res.status(500).json({ error: 'Failed to delete all notifications' });
@@ -159,27 +171,6 @@ router.get('/:userId/type/:type', async (req, res) => {
   } catch (error) {
     console.error('Error fetching notifications by type:', error);
     res.status(500).json({ error: 'Failed to fetch notifications by type' });
-  }
-});
-
-// Create a notification (helper for other services)
-router.post('/', async (req, res) => {
-  try {
-    const notificationData = req.body;
-
-    if (!notificationData.userId || !notificationData.type || !notificationData.title) {
-      return res.status(400).json({ 
-        error: 'userId, type, and title are required' 
-      });
-    }
-
-    const notification = new Notification(notificationData);
-    await notification.save();
-
-    res.status(201).json(notification);
-  } catch (error) {
-    console.error('Error creating notification:', error);
-    res.status(500).json({ error: 'Failed to create notification' });
   }
 });
 

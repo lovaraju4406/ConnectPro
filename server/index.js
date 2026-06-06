@@ -1,243 +1,170 @@
+// server/index.js — REPLACE your existing file with this
+// PATH: server/index.js
+
 const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
-const path = require("path");
+const http = require("http");
+const { Server } = require("socket.io");
 require("dotenv").config();
 
 const app = express();
+const server = http.createServer(app);
 const PORT = process.env.PORT || 5000;
 
-// Enhanced CORS configuration for production
-app.use(
-  cors({
-    origin: [
-      "http://localhost:3000",
-      "https://mini-linkedin-platform.vercel.app", // Add your Vercel URL here later
-      /\.vercel\.app$/, // Allow all Vercel preview deployments
-    ],
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
+// ── Middleware imports (safe — won't crash if not installed) ──────────────────
+let generalRateLimit, authRateLimit;
+try {
+  const rl = require("./middleware/rateLimit");
+  generalRateLimit = rl.general;
+  authRateLimit    = rl.auth;
+} catch {
+  const passthrough = (_req, _res, next) => next();
+  generalRateLimit = passthrough;
+  authRateLimit    = passthrough;
+}
+
+let errorHandler, notFoundHandler;
+try {
+  const eh = require("./middleware/errorHandler");
+  errorHandler    = eh.errorHandler;
+  notFoundHandler = eh.notFoundHandler;
+} catch {
+  notFoundHandler = (req, res) =>
+    res.status(404).json({ error: "Route not found", path: req.originalUrl });
+  // eslint-disable-next-line no-unused-vars
+  errorHandler = (err, req, res, next) => {
+    console.error("Error:", err.message);
+    res.status(err.statusCode || 500).json({ error: err.message || "Internal server error" });
+  };
+}
+
+// ── CORS ──────────────────────────────────────────────────────────────────────
+const allowedOrigins = [
+  "http://localhost:3000",
+  "https://devsync.dev",
+  "https://mini-linkedin-platform.vercel.app",
+  /\.vercel\.app$/,
+];
+
+const io = new Server(server, {
+  cors: { origin: allowedOrigins, methods: ["GET", "POST"], credentials: true },
+});
+
+app.use(cors({
+  origin: allowedOrigins,
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+}));
+
+// ── Body parsing ──────────────────────────────────────────────────────────────
+app.use(express.json({ limit: "10mb" }));
+app.use(express.urlencoded({ extended: true, limit: "10mb" }));
+
+// ── Health check ──────────────────────────────────────────────────────────────
+app.get("/health", (_req, res) =>
+  res.json({
+    status: "OK",
+    app: "DevSync API",
+    version: "2.0.0",
+    timestamp: new Date().toISOString(),
+    environment: process.env.NODE_ENV || "development",
   })
 );
 
-// Middleware
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+app.get("/", (_req, res) =>
+  res.json({ message: "DevSync API is running!", version: "2.0.0" })
+);
 
-// Health check endpoint for Render
-app.get("/health", (req, res) => {
-  res.status(200).json({
-    status: "OK",
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
-    environment: process.env.NODE_ENV || "development",
-  });
-});
-
-// Root endpoint
-app.get("/", (req, res) => {
-  res.json({
-    message: "Mini LinkedIn API is running!",
-    version: "1.0.0",
-    endpoints: {
-      health: "/health",
-      users: "/api/users",
-      posts: "/api/posts",
-      upload: "/api/upload",
-      jobs: "/api/jobs",
-      messages: "/api/messages",
-      connections: "/api/connections",
-      notifications: "/api/notifications",
-    },
-  });
-});
-
-// MongoDB connection with better error handling
+// ── MongoDB ───────────────────────────────────────────────────────────────────
 const connectDB = async () => {
   try {
-    const mongoURI =
-      process.env.MONGODB_URI || "mongodb://localhost:27017/mini-linkedin";
-
-    await mongoose.connect(mongoURI, {
-      useNewUrlParser: true,
-      useUnifiedTopology: true,
-    });
-
-    console.log("MongoDB connected successfully");
-  } catch (error) {
-    console.error("MongoDB connection error:", error.message);
-    // Don't exit process in production, let Render handle restarts
-    if (process.env.NODE_ENV !== "production") {
-      process.exit(1);
-    }
-    setTimeout(connectDB, 5000); // Retry after 5 seconds
+    const uri = process.env.MONGODB_URI || "mongodb://localhost:27017/devsync";
+    await mongoose.connect(uri);
+    console.log("✅ MongoDB connected");
+  } catch (err) {
+    console.error("❌ MongoDB connection error:", err.message);
+    setTimeout(connectDB, 5000);
   }
 };
 
-// Handle MongoDB connection events
-mongoose.connection.on("disconnected", () => {
-  console.log("MongoDB disconnected. Attempting to reconnect...");
-  if (process.env.NODE_ENV === "production") {
-    connectDB();
-  }
-});
+// ── Socket.IO ─────────────────────────────────────────────────────────────────
+const activeUsers = new Map();
 
-mongoose.connection.on("error", (err) => {
-  console.error("MongoDB error:", err);
-});
+io.on("connection", (socket) => {
+  socket.on("join", (userId) => {
+    if (!userId) return;
+    socket.join(userId);
+    activeUsers.set(userId, socket.id);
+    socket.emit("connected", { userId, timestamp: new Date() });
+  });
 
-// Debug middleware to log all requests
-app.use((req, res, next) => {
-  console.log(`${req.method} ${req.path} - ${new Date().toISOString()}`);
-  next();
-});
+  socket.on("typing",      ({ conversationId, userId }) =>
+    socket.to(conversationId).emit("user_typing", { userId }));
+  socket.on("stop_typing", ({ conversationId, userId }) =>
+    socket.to(conversationId).emit("user_stop_typing", { userId }));
 
-// Routes with better error handling and debugging
-try {
-  console.log("Loading route files...");
-
-  // Load users router
-  console.log("Loading users router...");
-  const usersRouter = require("./routes/users");
-  console.log("Users router loaded successfully");
-
-  // Load posts router
-  console.log("Loading posts router...");
-  const postsRouter = require("./routes/posts");
-  console.log("Posts router loaded successfully");
-
-  // Load upload router
-  console.log("Loading upload router...");
-  const uploadRouter = require("./routes/upload");
-  console.log("Upload router loaded successfully");
-
-  // Load jobs router
-  console.log("Loading jobs router...");
-  const jobsRouter = require("./routes/jobs");
-  console.log("Jobs router loaded successfully");
-
-  // Load messages router
-  console.log("Loading messages router...");
-  const messagesRouter = require("./routes/messages");
-  console.log("Messages router loaded successfully");
-
-  // Load connections router
-  console.log("Loading connections router...");
-  const connectionsRouter = require("./routes/connections");
-  console.log("Connections router loaded successfully");
-
-  // Load notifications router
-  console.log("Loading notifications router...");
-  const notificationsRouter = require("./routes/notifications");
-  console.log("Notifications router loaded successfully");
-
-  // Register routes
-  console.log("Registering routes...");
-  app.use("/api/users", usersRouter);
-  console.log("Users routes registered at /api/users");
-
-  app.use("/api/posts", postsRouter);
-  console.log("Posts routes registered at /api/posts");
-
-  app.use("/api/upload", uploadRouter);
-  console.log("Upload routes registered at /api/upload");
-
-  app.use("/api/jobs", jobsRouter);
-  console.log("Jobs routes registered at /api/jobs");
-
-  app.use("/api/messages", messagesRouter);
-  console.log("Messages routes registered at /api/messages");
-
-  app.use("/api/connections", connectionsRouter);
-  console.log("Connections routes registered at /api/connections");
-
-  app.use("/api/notifications", notificationsRouter);
-  console.log("Notifications routes registered at /api/notifications");
-
-  console.log("All routes loaded and registered successfully");
-
-  // List all registered routes for debugging
-  console.log("Registered routes:");
-  app._router.stack.forEach((middleware) => {
-    if (middleware.route) {
-      console.log(
-        `  ${Object.keys(middleware.route.methods)} ${middleware.route.path}`
-      );
-    } else if (middleware.name === "router") {
-      middleware.handle.stack.forEach((handler) => {
-        if (handler.route) {
-          console.log(
-            `  ${Object.keys(handler.route.methods)} ${middleware.regexp.source
-              .replace("\\", "")
-              .replace("?", "")}${handler.route.path}`
-          );
-        }
-      });
+  socket.on("disconnect", () => {
+    for (const [uid, sid] of activeUsers.entries()) {
+      if (sid === socket.id) { activeUsers.delete(uid); break; }
     }
   });
-} catch (error) {
-  console.error("Error loading routes:", error);
-  console.error("Stack trace:", error.stack);
+});
+
+app.set("io", io);
+
+// ── Dev request logging ───────────────────────────────────────────────────────
+if (process.env.NODE_ENV !== "production") {
+  app.use((req, _res, next) => {
+    console.log(`${req.method} ${req.path}`);
+    next();
+  });
 }
 
-// Error handling middleware
-app.use((err, req, res, next) => {
-  console.error("Unhandled error:", err.stack);
-  res.status(500).json({
-    message: "Something went wrong!",
-    error: process.env.NODE_ENV === "production" ? {} : err.stack,
+// ── Rate limiting ─────────────────────────────────────────────────────────────
+app.use("/api", generalRateLimit);
+
+// ── Routes ────────────────────────────────────────────────────────────────────
+try {
+  const usersRouter         = require("./routes/users");
+  const postsRouter         = require("./routes/posts");
+  const connectionsRouter   = require("./routes/connections");
+  const jobsRouter          = require("./routes/jobs");
+  const messagesRouter      = require("./routes/messages");
+  const notificationsRouter = require("./routes/notifications");
+
+  if (typeof postsRouter.setSocketIO       === "function") postsRouter.setSocketIO(io);
+  if (typeof connectionsRouter.setSocketIO === "function") connectionsRouter.setSocketIO(io);
+
+  app.use("/api/users",         usersRouter);
+  app.use("/api/posts",         postsRouter);
+  app.use("/api/connections",   connectionsRouter);
+  app.use("/api/jobs",          jobsRouter);
+  app.use("/api/messages",      messagesRouter);
+  app.use("/api/notifications", notificationsRouter);
+
+  try {
+    const uploadRouter = require("./routes/upload");
+    app.use("/api/upload", uploadRouter);
+  } catch { /* upload route optional */ }
+
+  console.log("✅ All routes loaded");
+} catch (err) {
+  console.error("❌ Error loading routes:", err.message);
+}
+
+// ── 404 + Error handlers ──────────────────────────────────────────────────────
+app.use(notFoundHandler);
+app.use(errorHandler);
+
+// ── Start ─────────────────────────────────────────────────────────────────────
+connectDB().then(() => {
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log(`🚀 DevSync API running on port ${PORT}`);
+    console.log(`📡 Socket.IO enabled`);
+    console.log(`❤️  Health: http://localhost:${PORT}/health`);
   });
 });
 
-// 404 handler
-app.use("*", (req, res) => {
-  console.log(`404 - Route not found: ${req.method} ${req.originalUrl}`);
-  res.status(404).json({
-    message: "Route not found",
-    path: req.originalUrl,
-    method: req.method,
-  });
-});
-
-// Graceful shutdown handling
-process.on("SIGTERM", async () => {
-  console.log("SIGTERM received. Shutting down gracefully...");
-  try {
-  await mongoose.connection.close();
-  console.log("MongoDB connection closed.");
-  process.exit(0);
-} catch (error) {
-  console.error("Error closing MongoDB connection:", error);
-  process.exit(1);
-}
-});
-
-process.on("SIGINT", async () => {
-  console.log("SIGINT received. Shutting down gracefully...");
-  try {
-  await mongoose.connection.close();
-  console.log("MongoDB connection closed.");
-  process.exit(0);
-} catch (error) {
-  console.error("Error closing MongoDB connection:", error);
-  process.exit(1);
-}
-});
-
-// Connect to database
-connectDB();
-
-// Start server
-const server = app.listen(PORT, "0.0.0.0", () => {
-  console.log(`Server running on port ${PORT}`);
-  console.log(`Environment: ${process.env.NODE_ENV || "development"}`);
-  console.log(`Health check available at: http://localhost:${PORT}/health`);
-});
-
-// Handle server errors
-server.on("error", (error) => {
-  console.error("Server error:", error);
-});
-
-module.exports = app;
+module.exports = { app, server, io };

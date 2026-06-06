@@ -1,337 +1,411 @@
-'use client';
+"use client";
+// PATH: src/app/network/page.js — REPLACE entire file
 
-import { useState, useEffect } from 'react';
-import { useAuth } from '@/context/AuthContext';
-import { useRouter } from 'next/navigation';
-import { Users, UserPlus, UserCheck, UserX, Search } from 'lucide-react';
-import Link from 'next/link';
+import { useState, useEffect } from "react";
+import { useAuth } from "@/context/AuthContext";
+import { NavbarLayout } from "@/components/layout/NavbarLayout";
+import Link from "next/link";
+import {
+  Users, UserPlus, UserCheck, UserX,
+  Search, MessageSquare, RefreshCw,
+} from "lucide-react";
+
+// ── Direct backend URL — bypasses Next.js proxy conflicts ─────────────────────
+const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api";
+
+function getInitials(name) {
+  if (!name || typeof name !== "string") return "?";
+  return name.split(" ").filter(Boolean).map(w => w[0]).join("").toUpperCase().slice(0, 2) || "?";
+}
+
+function toArray(data) {
+  if (Array.isArray(data))              return data;
+  if (Array.isArray(data?.connections)) return data.connections;
+  if (Array.isArray(data?.requests))    return data.requests;
+  if (Array.isArray(data?.suggestions)) return data.suggestions;
+  if (Array.isArray(data?.users))       return data.users;
+  if (Array.isArray(data?.data))        return data.data;
+  return [];
+}
 
 export default function NetworkPage() {
   const { user } = useAuth();
-  const router = useRouter();
-  const [activeTab, setActiveTab] = useState('connections');
-  const [connections, setConnections] = useState([]);
-  const [requests, setRequests] = useState([]);
-  const [suggestions, setSuggestions] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [searchQuery, setSearchQuery] = useState('');
 
-  useEffect(() => {
-    if (user) {
-      fetchData();
-    }
-  }, [user, activeTab]);
+  const [activeTab,     setActiveTab]     = useState("suggestions");
+  const [connections,   setConnections]   = useState([]);
+  const [requests,      setRequests]      = useState([]);
+  const [suggestions,   setSuggestions]   = useState([]);
+  const [loading,       setLoading]       = useState(true);
+  const [searchQuery,   setSearchQuery]   = useState("");
+  const [actionLoading, setActionLoading] = useState({});
+  const [sentRequests,  setSentRequests]  = useState(new Set());
+
+  useEffect(() => { if (user) fetchData(); }, [user, activeTab]);
 
   const fetchData = async () => {
+    if (!user) return;
+    setLoading(true);
+
     try {
-      setLoading(true);
-      
-      if (activeTab === 'connections') {
-        const response = await fetch(
-          `${process.env.NEXT_PUBLIC_API_URL}/connections/${user.uid}?status=accepted`
-        );
-        const data = await response.json();
-        setConnections(data);
-      } else if (activeTab === 'requests') {
-        const response = await fetch(
-          `${process.env.NEXT_PUBLIC_API_URL}/connections/${user.uid}/requests`
-        );
-        const data = await response.json();
-        setRequests(data);
-      } else if (activeTab === 'suggestions') {
-        const response = await fetch(
-          `${process.env.NEXT_PUBLIC_API_URL}/connections/${user.uid}/suggestions?limit=20`
-        );
-        const data = await response.json();
-        setSuggestions(data);
+      if (activeTab === "connections") {
+        const res  = await fetch(`${API}/connections/${user.uid}?status=accepted`);
+        const data = await res.json();
+        setConnections(toArray(data));
+
+      } else if (activeTab === "requests") {
+        const res  = await fetch(`${API}/connections/${user.uid}/requests`);
+        const data = await res.json();
+        setRequests(toArray(data));
+
+      } else {
+        // ── Fetch ALL users directly from backend ─────────────────────────────
+        // Uses direct backend URL to avoid Next.js route conflicts
+        let allUsers = [];
+
+        try {
+          // Primary: get all users directly from backend
+          const res  = await fetch(`${API}/users`);
+          if (res.ok) {
+            const data = await res.json();
+            allUsers = toArray(data).filter(u => u.firebaseUid !== user.uid);
+          }
+        } catch (e) {
+          console.warn("Primary fetch failed:", e.message);
+        }
+
+        // Fallback: use suggestions endpoint
+        if (allUsers.length === 0) {
+          try {
+            const res  = await fetch(`${API}/connections/${user.uid}/suggestions?limit=50`);
+            if (res.ok) {
+              const data = await res.json();
+              allUsers = toArray(data).map(item => item.user || item).filter(u => u?.firebaseUid && u.firebaseUid !== user.uid);
+            }
+          } catch (e) {
+            console.warn("Suggestions fetch failed:", e.message);
+          }
+        }
+
+        // Further fallback: search with common terms
+        if (allUsers.length === 0) {
+          try {
+            const seen = new Map();
+            for (const q of ["a", "e", "o"]) {
+              const res  = await fetch(`${API}/users/search?q=${q}&limit=20`);
+              if (res.ok) {
+                const data = await res.json();
+                toArray(data).forEach(u => {
+                  if (u.firebaseUid && u.firebaseUid !== user.uid) {
+                    seen.set(u.firebaseUid, u);
+                  }
+                });
+              }
+            }
+            allUsers = Array.from(seen.values());
+          } catch (e) {
+            console.warn("Search fallback failed:", e.message);
+          }
+        }
+
+        // Get already-connected UIDs to filter them out
+        let connectedUids = new Set();
+        try {
+          const res  = await fetch(`${API}/connections/${user.uid}?status=accepted`);
+          if (res.ok) {
+            const data = await res.json();
+            toArray(data).forEach(c => {
+              const person = c.user || c;
+              if (person?.firebaseUid) connectedUids.add(person.firebaseUid);
+            });
+          }
+          // Also exclude pending requests
+          const res2 = await fetch(`${API}/connections/${user.uid}?status=pending`);
+          if (res2.ok) {
+            const data2 = await res2.json();
+            toArray(data2).forEach(c => {
+              const person = c.user || c;
+              if (person?.firebaseUid) connectedUids.add(person.firebaseUid);
+            });
+          }
+        } catch {}
+
+        // Final filtered list
+        const finalList = allUsers
+          .filter(u => !connectedUids.has(u.firebaseUid))
+          .map(u => ({ user: u, commonSkills: 0 }));
+
+        setSuggestions(finalList);
       }
-    } catch (error) {
-      console.error('Error fetching data:', error);
+    } catch (err) {
+      console.error("Network fetch error:", err);
     } finally {
       setLoading(false);
     }
   };
 
-  const handleConnect = async (userId) => {
-    try {
-      const response = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/connections/request`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            senderId: user.uid,
-            receiverId: userId,
-            message: 'I would like to connect with you!'
-          })
-        }
-      );
+  const setAction = (id, state) =>
+    setActionLoading(p => ({ ...p, [id]: state }));
 
-      if (response.ok) {
-        alert('Connection request sent!');
-        fetchData();
-      }
-    } catch (error) {
-      console.error('Error sending connection request:', error);
-    }
+  const handleConnect = async (targetUid) => {
+    setAction(targetUid, "connecting");
+    try {
+      const res = await fetch(`${API}/connections/request`, {
+  method:  "POST",
+  headers: { "Content-Type": "application/json" },
+  body:    JSON.stringify({ senderId: user.uid, receiverId: targetUid }),
+});
+// 201 = new request, 409 = already exists — both mean "request sent"
+if (res.ok || res.status === 409) {
+  setSentRequests(prev => new Set([...prev, targetUid]));
+}
+    } catch (e) { console.error(e); }
+    finally { setAction(targetUid, null); }
   };
 
   const handleAccept = async (connectionId) => {
+    setAction(connectionId, "accepting");
     try {
-      const response = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/connections/${connectionId}/accept`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: user.uid })
-        }
-      );
-
-      if (response.ok) {
-        alert('Connection accepted!');
-        fetchData();
-      }
-    } catch (error) {
-      console.error('Error accepting connection:', error);
-    }
+      await fetch(`${API}/connections/${connectionId}/accept`, {
+        method:  "PUT",
+        headers: { "Content-Type": "application/json" },
+        body:    JSON.stringify({ userId: user.uid }),
+      });
+      fetchData();
+    } catch (e) { console.error(e); }
+    finally { setAction(connectionId, null); }
   };
 
   const handleReject = async (connectionId) => {
+    setAction(connectionId, "rejecting");
     try {
-      const response = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/connections/${connectionId}/reject`,
-        {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ userId: user.uid })
-        }
-      );
-
-      if (response.ok) {
-        alert('Connection rejected');
-        fetchData();
-      }
-    } catch (error) {
-      console.error('Error rejecting connection:', error);
-    }
+      await fetch(`${API}/connections/${connectionId}/reject`, {
+        method:  "PUT",
+        headers: { "Content-Type": "application/json" },
+        body:    JSON.stringify({ userId: user.uid }),
+      });
+      fetchData();
+    } catch (e) { console.error(e); }
+    finally { setAction(connectionId, null); }
   };
 
-  const handleRemove = async (otherUserId) => {
-    if (!confirm('Are you sure you want to remove this connection?')) return;
-
+  const handleRemove = async (otherUid) => {
+    if (!confirm("Remove this connection?")) return;
+    setAction(otherUid, "removing");
     try {
-      const response = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/connections/remove/${user.uid}/${otherUserId}`,
-        { method: 'DELETE' }
-      );
-
-      if (response.ok) {
-        alert('Connection removed');
-        fetchData();
-      }
-    } catch (error) {
-      console.error('Error removing connection:', error);
-    }
+      await fetch(`${API}/connections/remove/${user.uid}/${otherUid}`, { method: "DELETE" });
+      fetchData();
+    } catch (e) { console.error(e); }
+    finally { setAction(otherUid, null); }
   };
 
-  const filteredData = () => {
-    let data = [];
-    if (activeTab === 'connections') data = connections;
-    else if (activeTab === 'requests') data = requests;
-    else if (activeTab === 'suggestions') data = suggestions;
+  const getFiltered = () => {
+    let data = activeTab === "connections"
+      ? connections
+      : activeTab === "requests"
+      ? requests
+      : suggestions;
 
-    if (!searchQuery) return data;
+    if (!Array.isArray(data)) return [];
+    if (!searchQuery.trim()) return data;
 
     return data.filter(item => {
-      const name = item.user?.name || item.sender?.name || item.name || '';
-      return name.toLowerCase().includes(searchQuery.toLowerCase());
+      const person = item.user || item.sender || item;
+      return (
+        (person?.name     || "").toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (person?.headline || "").toLowerCase().includes(searchQuery.toLowerCase())
+      );
     });
   };
 
-  if (!user) {
-    router.push('/auth/login');
-    return null;
-  }
+  const filtered = getFiltered();
+
+  const tabs = [
+    { id: "suggestions", label: "Suggestions", icon: UserPlus,  count: suggestions.length },
+    { id: "connections", label: "Connections", icon: UserCheck, count: connections.length },
+    { id: "requests",    label: "Requests",    icon: Users,     count: requests.length },
+  ];
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Header */}
-        <div className="mb-8">
-          <h1 className="text-3xl font-bold text-gray-900 mb-6">My Network</h1>
+    <NavbarLayout>
+      <div className="max-w-4xl mx-auto">
 
-          {/* Tabs */}
-          <div className="flex gap-4 border-b mb-6">
-            <button
-              onClick={() => setActiveTab('connections')}
-              className={`pb-4 px-4 font-medium transition ${
-                activeTab === 'connections'
-                  ? 'text-blue-600 border-b-2 border-blue-600'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <UserCheck className="w-5 h-5" />
-                Connections
-                {connections.length > 0 && (
-                  <span className="px-2 py-0.5 bg-blue-100 text-blue-600 rounded-full text-sm">
-                    {connections.length}
-                  </span>
-                )}
-              </div>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('requests')}
-              className={`pb-4 px-4 font-medium transition ${
-                activeTab === 'requests'
-                  ? 'text-blue-600 border-b-2 border-blue-600'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <Users className="w-5 h-5" />
-                Requests
-                {requests.length > 0 && (
-                  <span className="px-2 py-0.5 bg-blue-100 text-blue-600 rounded-full text-sm">
-                    {requests.length}
-                  </span>
-                )}
-              </div>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('suggestions')}
-              className={`pb-4 px-4 font-medium transition ${
-                activeTab === 'suggestions'
-                  ? 'text-blue-600 border-b-2 border-blue-600'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <UserPlus className="w-5 h-5" />
-                Suggestions
-              </div>
-            </button>
+        <div className="flex items-center justify-between mb-6">
+          <div>
+            <h1 className="text-2xl font-bold text-[var(--ds-text-primary)]">My Network</h1>
+            <p className="text-sm text-[var(--ds-text-secondary)] mt-0.5">
+              Discover developers, manage connections and requests
+            </p>
           </div>
-
-          {/* Search */}
-          <div className="relative max-w-md">
-            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 w-5 h-5" />
-            <input
-              type="text"
-              placeholder={`Search ${activeTab}...`}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full pl-10 pr-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-            />
-          </div>
+          <button onClick={fetchData}
+            className="ds-btn ds-btn-secondary text-sm gap-1.5">
+            <RefreshCw className="w-4 h-4" /> Refresh
+          </button>
         </div>
 
-        {/* Content */}
+        {/* Tabs */}
+        <div className="flex gap-1 p-1 bg-[var(--ds-surface-3)] rounded-xl mb-5">
+          {tabs.map(({ id, label, icon: Icon, count }) => (
+            <button key={id} onClick={() => setActiveTab(id)}
+              className={`flex-1 flex items-center justify-center gap-2 px-3 py-2.5
+                          rounded-lg text-sm font-medium transition-all
+                          ${activeTab === id
+                            ? "bg-[var(--ds-surface-1)] text-[var(--ds-brand)] shadow-sm"
+                            : "text-[var(--ds-text-secondary)] hover:text-[var(--ds-text-primary)]"}`}>
+              <Icon className="w-4 h-4" />
+              <span className="hidden sm:block">{label}</span>
+              {count > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold
+                                 bg-[var(--ds-brand)] text-white">
+                  {count}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+
+        {/* Search */}
+        <div className="relative mb-5">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-[var(--ds-text-tertiary)]" />
+          <input
+            value={searchQuery}
+            onChange={e => setSearchQuery(e.target.value)}
+            placeholder={`Search ${activeTab}…`}
+            className="ds-input pl-10"
+          />
+        </div>
+
+        {/* Loading */}
         {loading ? (
-          <div className="text-center py-12">
-            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto"></div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {[...Array(6)].map((_, i) => (
+              <div key={i} className="ds-card animate-pulse flex flex-col items-center gap-3 p-5">
+                <div className="w-16 h-16 rounded-2xl ds-skeleton" />
+                <div className="h-3 ds-skeleton rounded w-2/3" />
+                <div className="h-3 ds-skeleton rounded w-1/2" />
+                <div className="h-8 ds-skeleton rounded w-full mt-2" />
+              </div>
+            ))}
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="ds-card text-center py-16">
+            <Users className="w-14 h-14 text-[var(--ds-text-tertiary)] mx-auto mb-3" />
+            <p className="font-semibold text-[var(--ds-text-primary)] mb-1">
+              {activeTab === "suggestions" ? "No developers found" : `No ${activeTab} yet`}
+            </p>
+            <p className="text-sm text-[var(--ds-text-tertiary)] mb-4">
+              {activeTab === "suggestions"
+                ? "Make sure your backend server is running on port 5000"
+                : `No ${activeTab} to show`}
+            </p>
+            <button onClick={fetchData} className="ds-btn ds-btn-primary text-sm gap-1.5">
+              <RefreshCw className="w-4 h-4" /> Try again
+            </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {filteredData().length === 0 ? (
-              <div className="col-span-full text-center py-12">
-                <p className="text-gray-600">No {activeTab} found</p>
-              </div>
-            ) : (
-              filteredData().map((item) => {
-                const person = item.user || item.sender || item;
-                
-                return (
-                  <div
-                    key={item._id || person.firebaseUid}
-                    className="bg-white rounded-lg shadow-sm p-6"
-                  >
-                    <Link
-                      href={`/profile/${person.firebaseUid}`}
-                      className="flex flex-col items-center text-center"
-                    >
-                      {person.profilePicture ? (
-                        <img
-                          src={person.profilePicture}
-                          alt={person.name}
-                          className="w-20 h-20 rounded-full object-cover mb-4"
-                        />
-                      ) : (
-                        <div className="w-20 h-20 rounded-full bg-blue-600 flex items-center justify-center text-white text-2xl font-semibold mb-4">
-                          {person.name?.charAt(0).toUpperCase()}
-                        </div>
-                      )}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {filtered.map(item => {
+              const person = item.user || item.sender || item;
+              const itemId = item._id || person?.firebaseUid;
+              const busy   = actionLoading[itemId] || actionLoading[person?.firebaseUid];
+              const sent   = sentRequests.has(person?.firebaseUid);
 
-                      <h3 className="font-semibold text-gray-900 mb-1">
-                        {person.name}
-                      </h3>
-                      <p className="text-sm text-gray-600 mb-2">
-                        {person.headline || person.bio || person.email}
-                      </p>
+              return (
+                <div key={itemId}
+                  className="ds-card flex flex-col items-center text-center p-5
+                             hover:border-[var(--ds-brand)]/40 transition-all">
 
-                      {item.mutualConnections > 0 && (
-                        <p className="text-xs text-gray-500 mb-4">
-                          {item.mutualConnections} mutual connection{item.mutualConnections !== 1 ? 's' : ''}
-                        </p>
-                      )}
-                    </Link>
+                  <Link href={`/profile/${person?.firebaseUid}`} className="mb-3">
+                    {person?.profilePicture ? (
+                      <img src={person.profilePicture} alt={person.name}
+                        className="w-16 h-16 rounded-2xl object-cover hover:opacity-90 transition-opacity" />
+                    ) : (
+                      <div className="w-16 h-16 rounded-2xl bg-[var(--ds-brand-muted)]
+                                      flex items-center justify-center text-[var(--ds-brand)]
+                                      text-xl font-bold hover:opacity-90 transition-opacity">
+                        {getInitials(person?.name)}
+                      </div>
+                    )}
+                  </Link>
 
-                    {/* Action Buttons */}
-                    <div className="mt-4 flex gap-2">
-                      {activeTab === 'connections' && (
-                        <>
-                          <Link
-                            href={`/messaging?userId=${person.firebaseUid}`}
-                            className="flex-1 px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition text-center text-sm"
-                          >
-                            Message
-                          </Link>
-                          <button
-                            onClick={() => handleRemove(person.firebaseUid)}
-                            className="px-4 py-2 border border-red-300 text-red-600 rounded-lg hover:bg-red-50 transition text-sm"
-                          >
-                            <UserX className="w-4 h-4" />
-                          </button>
-                        </>
-                      )}
+                  <Link href={`/profile/${person?.firebaseUid}`}
+                    className="font-semibold text-sm text-[var(--ds-text-primary)]
+                               hover:text-[var(--ds-brand)] transition-colors line-clamp-1">
+                    {person?.name || "Developer"}
+                  </Link>
 
-                      {activeTab === 'requests' && (
-                        <>
-                          <button
-                            onClick={() => handleAccept(item._id)}
-                            className="flex-1 px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition text-sm"
-                          >
-                            Accept
-                          </button>
-                          <button
-                            onClick={() => handleReject(item._id)}
-                            className="flex-1 px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50 transition text-sm"
-                          >
-                            Decline
-                          </button>
-                        </>
-                      )}
+                  {person?.headline && (
+                    <p className="text-xs text-[var(--ds-text-secondary)] mt-1 line-clamp-2 px-1">
+                      {person.headline}
+                    </p>
+                  )}
 
-                      {activeTab === 'suggestions' && (
-                        <button
-                          onClick={() => handleConnect(person.firebaseUid)}
-                          className="w-full px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition text-sm flex items-center justify-center gap-2"
-                        >
-                          <UserPlus className="w-4 h-4" />
-                          Connect
-                        </button>
-                      )}
+                  {person?.location && (
+                    <p className="text-xs text-[var(--ds-text-tertiary)] mt-1">
+                      📍 {person.location}
+                    </p>
+                  )}
+
+                  {person?.skills?.length > 0 && (
+                    <div className="flex flex-wrap gap-1 justify-center mt-2">
+                      {person.skills.slice(0, 3).map(s => (
+                        <span key={s} className="ds-tag text-[10px] px-2 py-0.5">{s}</span>
+                      ))}
                     </div>
+                  )}
+
+                  <div className="flex gap-2 w-full mt-4">
+                    {activeTab === "suggestions" && (
+                      sent ? (
+                        <div className="ds-btn ds-btn-secondary flex-1 text-xs py-2 cursor-default opacity-70">
+                          ✓ Request sent
+                        </div>
+                      ) : (
+                        <button onClick={() => handleConnect(person?.firebaseUid)}
+                          disabled={!!busy}
+                          className="ds-btn ds-btn-primary w-full text-xs py-2 gap-1">
+                          {busy === "connecting"
+                            ? <div className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                            : <><UserPlus className="w-3.5 h-3.5" /> Connect</>}
+                        </button>
+                      )
+                    )}
+
+                    {activeTab === "connections" && (
+                      <>
+                        <Link href={`/messaging?userId=${person?.firebaseUid}`}
+                          className="ds-btn ds-btn-secondary flex-1 text-xs py-2 gap-1">
+                          <MessageSquare className="w-3.5 h-3.5" /> Message
+                        </Link>
+                        <button onClick={() => handleRemove(person?.firebaseUid)}
+                          disabled={!!busy}
+                          className="ds-btn ds-btn-ghost text-xs py-2 px-3
+                                     text-[var(--ds-danger)] hover:bg-red-50 dark:hover:bg-red-950">
+                          <UserX className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+
+                    {activeTab === "requests" && (
+                      <>
+                        <button onClick={() => handleAccept(item._id)} disabled={!!busy}
+                          className="ds-btn ds-btn-primary flex-1 text-xs py-2">
+                          {busy === "accepting"
+                            ? <div className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                            : "Accept"}
+                        </button>
+                        <button onClick={() => handleReject(item._id)} disabled={!!busy}
+                          className="ds-btn ds-btn-secondary flex-1 text-xs py-2">
+                          Decline
+                        </button>
+                      </>
+                    )}
                   </div>
-                );
-              })
-            )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>
-    </div>
+    </NavbarLayout>
   );
 }

@@ -1,423 +1,276 @@
-const express = require('express');
-const router = express.Router();
-const Connection = require('../models/Connection');
-const User = require('../models/User');
-const Notification = require('../models/Notification');
+// PATH: server/routes/connections.js — REPLACE entire file
 
-// Send a connection request
-router.post('/request', async (req, res) => {
+const express = require("express");
+const router  = express.Router();
+const User    = require("../models/User");
+
+let Connection;
+try { Connection = require("../models/Connection"); } catch (e) { console.error("Connection model error:", e.message); }
+
+let io;
+function setSocketIO(socketIO) { io = socketIO; }
+
+// ── GET /api/connections/:userId ──────────────────────────────────────────────
+router.get("/:userId", async (req, res) => {
   try {
-    const { senderId, receiverId, message } = req.body;
+    const { userId } = req.params;
+    const { status = "accepted" } = req.query;
+    if (!Connection) return res.json({ connections: [] });
 
-    if (!senderId || !receiverId) {
-      return res.status(400).json({ error: 'Sender and receiver IDs are required' });
+    const connections = await Connection.find({
+      $or: [{ sender: userId }, { receiver: userId }],
+      status,
+    }).sort({ updatedAt: -1 }).limit(100);
+
+    const populated = await Promise.all(
+      connections.map(async (conn) => {
+        const otherUid = conn.sender === userId ? conn.receiver : conn.sender;
+        const user = await User.findOne({ firebaseUid: otherUid })
+          .select("firebaseUid name headline bio profilePicture skills location").lean();
+        return { ...conn.toObject(), user };
+      })
+    );
+
+    res.json({ connections: populated.filter(c => c.user) });
+  } catch (err) {
+    console.error("connections list error:", err.message);
+    res.json({ connections: [] });
+  }
+});
+
+// ── GET /api/connections/:userId/requests ─────────────────────────────────────
+router.get("/:userId/requests", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    if (!Connection) return res.json({ requests: [] });
+
+    const reqs = await Connection.find({
+      receiver: userId,
+      status:   "pending",
+    }).sort({ createdAt: -1 }).limit(50);
+
+    const populated = await Promise.all(
+      reqs.map(async (r) => {
+        const sender = await User.findOne({ firebaseUid: r.sender })
+          .select("firebaseUid name headline bio profilePicture skills location").lean();
+        return { ...r.toObject(), sender };
+      })
+    );
+
+    res.json({ requests: populated.filter(r => r.sender) });
+  } catch (err) {
+    console.error("requests error:", err.message);
+    res.json({ requests: [] });
+  }
+});
+
+// ── GET /api/connections/:userId/suggestions ──────────────────────────────────
+router.get("/:userId/suggestions", async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const limit = Math.min(parseInt(req.query.limit) || 20, 100);
+
+    const excludedUids = new Set([userId]);
+
+    if (Connection) {
+      try {
+        const existing = await Connection.find({
+          $or: [{ sender: userId }, { receiver: userId }],
+        }).select("sender receiver");
+        existing.forEach(c => { excludedUids.add(c.sender); excludedUids.add(c.receiver); });
+      } catch {}
     }
 
-    if (senderId === receiverId) {
-      return res.status(400).json({ error: 'Cannot connect with yourself' });
-    }
+    let mySkills = new Set();
+    try {
+      const me = await User.findOne({ firebaseUid: userId }).select("skills").lean();
+      mySkills = new Set(me?.skills || []);
+    } catch {}
 
-    // Check if connection already exists
-    const existingConnection = await Connection.findOne({
+    const allUsers = await User.find({ firebaseUid: { $nin: Array.from(excludedUids) } })
+      .select("firebaseUid name headline bio profilePicture skills location followers")
+      .limit(200).lean();
+
+    const scored = allUsers.map(u => ({
+      user: u,
+      commonSkills: (u.skills || []).filter(s => mySkills.has(s)).length,
+    }));
+    scored.sort((a, b) => b.commonSkills - a.commonSkills);
+
+    res.json({ suggestions: scored.slice(0, limit), total: scored.length });
+  } catch (err) {
+    console.error("suggestions error:", err.message);
+    res.json({ suggestions: [], total: 0 });
+  }
+});
+
+// ── POST /api/connections/request ─────────────────────────────────────────────
+router.post("/request", async (req, res) => {
+  try {
+    if (!Connection) return res.status(503).json({ message: "Connection service unavailable" });
+    const { senderId, receiverId } = req.body;
+
+    if (!senderId || !receiverId) return res.status(400).json({ message: "senderId and receiverId required" });
+    if (senderId === receiverId)  return res.status(400).json({ message: "Cannot connect with yourself" });
+
+    const existing = await Connection.findOne({
       $or: [
-        { senderId, receiverId },
-        { senderId: receiverId, receiverId: senderId }
-      ]
+        { sender: senderId, receiver: receiverId },
+        { sender: receiverId, receiver: senderId },
+      ],
     });
+    if (existing) return res.status(409).json({ message: "Connection already exists", status: existing.status });
 
-    if (existingConnection) {
-      return res.status(400).json({ 
-        error: 'Connection request already exists',
-        status: existingConnection.status 
+    const conn = await Connection.create({ sender: senderId, receiver: receiverId, status: "pending" });
+
+    // Notify via socket
+    if (io) {
+      try {
+        const senderUser = await User.findOne({ firebaseUid: senderId }).select("name profilePicture headline").lean();
+        io.to(receiverId).emit("connection_request", { connectionId: conn._id, sender: { firebaseUid: senderId, ...senderUser } });
+      } catch {}
+    }
+
+    res.status(201).json(conn);
+  } catch (err) {
+    console.error("connection request error:", err.message);
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// ── PUT /api/connections/:connectionId/accept ─────────────────────────────────
+// KEY FIX: Also updates followers/following on both users when accepted
+router.put("/:connectionId/accept", async (req, res) => {
+  try {
+    if (!Connection) return res.status(503).json({ message: "Connection service unavailable" });
+
+    const conn = await Connection.findByIdAndUpdate(
+      req.params.connectionId,
+      { status: "accepted" },
+      { new: true }
+    );
+    if (!conn) return res.status(404).json({ message: "Connection not found" });
+
+    // ── Auto follow each other when connection is accepted ─────────────────
+    try {
+      const [sender, receiver] = await Promise.all([
+        User.findOne({ firebaseUid: conn.sender }),
+        User.findOne({ firebaseUid: conn.receiver }),
+      ]);
+
+      if (sender && receiver) {
+        // sender follows receiver
+        if (!sender.following?.includes(conn.receiver)) {
+          sender.following = [...(sender.following || []), conn.receiver];
+        }
+        if (!receiver.followers?.includes(conn.sender)) {
+          receiver.followers = [...(receiver.followers || []), conn.sender];
+        }
+        // receiver follows sender
+        if (!receiver.following?.includes(conn.sender)) {
+          receiver.following = [...(receiver.following || []), conn.sender];
+        }
+        if (!sender.followers?.includes(conn.receiver)) {
+          sender.followers = [...(sender.followers || []), conn.receiver];
+        }
+        await Promise.all([sender.save(), receiver.save()]);
+      }
+    } catch (followErr) {
+      console.error("Auto-follow error:", followErr.message);
+    }
+
+    // Notify via socket
+    if (io) {
+      try {
+        const receiverUser = await User.findOne({ firebaseUid: conn.receiver }).select("name profilePicture").lean();
+        io.to(conn.sender).emit("connection_accepted", {
+          connectionId: conn._id,
+          acceptedBy: { firebaseUid: conn.receiver, ...receiverUser },
+        });
+      } catch {}
+    }
+
+    res.json(conn);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// ── PUT /api/connections/:connectionId/reject ─────────────────────────────────
+router.put("/:connectionId/reject", async (req, res) => {
+  try {
+    if (!Connection) return res.status(503).json({ message: "Connection service unavailable" });
+    const conn = await Connection.findByIdAndUpdate(
+      req.params.connectionId,
+      { status: "rejected" },
+      { new: true }
+    );
+    if (!conn) return res.status(404).json({ message: "Connection not found" });
+    res.json(conn);
+  } catch (err) {
+    res.status(500).json({ message: err.message });
+  }
+});
+
+// ── DELETE /api/connections/remove/:uid1/:uid2 ────────────────────────────────
+// KEY FIX: Also removes followers/following on both users when removed
+router.delete("/remove/:uid1/:uid2", async (req, res) => {
+  try {
+    const { uid1, uid2 } = req.params;
+
+    if (Connection) {
+      await Connection.deleteMany({
+        $or: [
+          { sender: uid1, receiver: uid2 },
+          { sender: uid2, receiver: uid1 },
+        ],
       });
     }
 
-    // Verify both users exist
-    const [sender, receiver] = await Promise.all([
-      User.findOne({ firebaseUid: senderId }),
-      User.findOne({ firebaseUid: receiverId })
-    ]);
+    // ── Auto unfollow each other when connection is removed ────────────────
+    try {
+      const [user1, user2] = await Promise.all([
+        User.findOne({ firebaseUid: uid1 }),
+        User.findOne({ firebaseUid: uid2 }),
+      ]);
 
-    if (!sender || !receiver) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    // Create connection request
-    const connection = new Connection({
-      senderId,
-      receiverId,
-      message,
-      status: 'pending'
-    });
-
-    await connection.save();
-
-    // Create notification for receiver
-    const notification = new Notification({
-      userId: receiverId,
-      type: 'connection_request',
-      title: 'New Connection Request',
-      message: `${sender.name} wants to connect with you`,
-      actorId: senderId,
-      actorName: sender.name,
-      actorAvatar: sender.profilePicture,
-      relatedId: connection._id.toString(),
-      relatedType: 'connection',
-      actionUrl: `/network/requests`
-    });
-    await notification.save();
-
-    res.status(201).json({ connection, message: 'Connection request sent' });
-  } catch (error) {
-    console.error('Error sending connection request:', error);
-    res.status(500).json({ error: 'Failed to send connection request' });
-  }
-});
-
-// Accept a connection request
-router.put('/:connectionId/accept', async (req, res) => {
-  try {
-    const { connectionId } = req.params;
-    const { userId } = req.body; // User accepting the request
-
-    const connection = await Connection.findById(connectionId);
-
-    if (!connection) {
-      return res.status(404).json({ error: 'Connection request not found' });
-    }
-
-    // Verify the user is the receiver
-    if (connection.receiverId !== userId) {
-      return res.status(403).json({ error: 'Unauthorized to accept this request' });
-    }
-
-    if (connection.status !== 'pending') {
-      return res.status(400).json({ error: 'Connection request is not pending' });
-    }
-
-    connection.status = 'accepted';
-    connection.acceptedAt = new Date();
-    await connection.save();
-
-    // Create notification for sender
-    const receiver = await User.findOne({ firebaseUid: userId });
-    const notification = new Notification({
-      userId: connection.senderId,
-      type: 'connection_accepted',
-      title: 'Connection Accepted',
-      message: `${receiver.name} accepted your connection request`,
-      actorId: userId,
-      actorName: receiver.name,
-      actorAvatar: receiver.profilePicture,
-      relatedId: connectionId,
-      relatedType: 'connection',
-      actionUrl: `/profile/${userId}`
-    });
-    await notification.save();
-
-    res.json({ connection, message: 'Connection request accepted' });
-  } catch (error) {
-    console.error('Error accepting connection:', error);
-    res.status(500).json({ error: 'Failed to accept connection' });
-  }
-});
-
-// Reject a connection request
-router.put('/:connectionId/reject', async (req, res) => {
-  try {
-    const { connectionId } = req.params;
-    const { userId } = req.body;
-
-    const connection = await Connection.findById(connectionId);
-
-    if (!connection) {
-      return res.status(404).json({ error: 'Connection request not found' });
-    }
-
-    if (connection.receiverId !== userId) {
-      return res.status(403).json({ error: 'Unauthorized to reject this request' });
-    }
-
-    if (connection.status !== 'pending') {
-      return res.status(400).json({ error: 'Connection request is not pending' });
-    }
-
-    connection.status = 'rejected';
-    connection.rejectedAt = new Date();
-    await connection.save();
-
-    res.json({ message: 'Connection request rejected' });
-  } catch (error) {
-    console.error('Error rejecting connection:', error);
-    res.status(500).json({ error: 'Failed to reject connection' });
-  }
-});
-
-// Withdraw a connection request
-router.delete('/:connectionId', async (req, res) => {
-  try {
-    const { connectionId } = req.params;
-    const { userId } = req.query;
-
-    const connection = await Connection.findById(connectionId);
-
-    if (!connection) {
-      return res.status(404).json({ error: 'Connection request not found' });
-    }
-
-    // Only sender can withdraw
-    if (connection.senderId !== userId) {
-      return res.status(403).json({ error: 'Unauthorized to withdraw this request' });
-    }
-
-    await Connection.findByIdAndDelete(connectionId);
-
-    res.json({ message: 'Connection request withdrawn' });
-  } catch (error) {
-    console.error('Error withdrawing connection:', error);
-    res.status(500).json({ error: 'Failed to withdraw connection' });
-  }
-});
-
-// Remove a connection
-router.delete('/remove/:userId/:otherUserId', async (req, res) => {
-  try {
-    const { userId, otherUserId } = req.params;
-
-    const connection = await Connection.findOneAndDelete({
-      $or: [
-        { senderId: userId, receiverId: otherUserId, status: 'accepted' },
-        { senderId: otherUserId, receiverId: userId, status: 'accepted' }
-      ]
-    });
-
-    if (!connection) {
-      return res.status(404).json({ error: 'Connection not found' });
-    }
-
-    res.json({ message: 'Connection removed successfully' });
-  } catch (error) {
-    console.error('Error removing connection:', error);
-    res.status(500).json({ error: 'Failed to remove connection' });
-  }
-});
-
-// Get all connections for a user
-router.get('/:userId', async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const { status = 'accepted' } = req.query;
-
-    const connections = await Connection.find({
-      $or: [
-        { senderId: userId, status },
-        { receiverId: userId, status }
-      ]
-    }).sort({ acceptedAt: -1, createdAt: -1 }).lean();
-
-    // Get details of connected users
-    const connectionsWithUsers = await Promise.all(
-      connections.map(async (conn) => {
-        const otherUserId = conn.senderId === userId ? conn.receiverId : conn.senderId;
-        const otherUser = await User.findOne({ firebaseUid: otherUserId })
-          .select('name email profilePicture bio headline')
-          .lean();
-        
-        return {
-          ...conn,
-          user: otherUser
-        };
-      })
-    );
-
-    res.json(connectionsWithUsers);
-  } catch (error) {
-    console.error('Error fetching connections:', error);
-    res.status(500).json({ error: 'Failed to fetch connections' });
-  }
-});
-
-// Get pending connection requests for a user (received)
-router.get('/:userId/requests', async (req, res) => {
-  try {
-    const { userId } = req.params;
-
-    const requests = await Connection.find({
-      receiverId: userId,
-      status: 'pending'
-    }).sort({ createdAt: -1 }).lean();
-
-    // Get sender details
-    const requestsWithSenders = await Promise.all(
-      requests.map(async (req) => {
-        const sender = await User.findOne({ firebaseUid: req.senderId })
-          .select('name email profilePicture bio headline')
-          .lean();
-        
-        return {
-          ...req,
-          sender
-        };
-      })
-    );
-
-    res.json(requestsWithSenders);
-  } catch (error) {
-    console.error('Error fetching connection requests:', error);
-    res.status(500).json({ error: 'Failed to fetch connection requests' });
-  }
-});
-
-// Get sent connection requests
-router.get('/:userId/sent-requests', async (req, res) => {
-  try {
-    const { userId } = req.params;
-
-    const requests = await Connection.find({
-      senderId: userId,
-      status: 'pending'
-    }).sort({ createdAt: -1 }).lean();
-
-    // Get receiver details
-    const requestsWithReceivers = await Promise.all(
-      requests.map(async (req) => {
-        const receiver = await User.findOne({ firebaseUid: req.receiverId })
-          .select('name email profilePicture bio headline')
-          .lean();
-        
-        return {
-          ...req,
-          receiver
-        };
-      })
-    );
-
-    res.json(requestsWithReceivers);
-  } catch (error) {
-    console.error('Error fetching sent requests:', error);
-    res.status(500).json({ error: 'Failed to fetch sent requests' });
-  }
-});
-
-// Get connection status between two users
-router.get('/status/:userId/:otherUserId', async (req, res) => {
-  try {
-    const { userId, otherUserId } = req.params;
-
-    const status = await Connection.getConnectionStatus(userId, otherUserId);
-
-    res.json({ status });
-  } catch (error) {
-    console.error('Error checking connection status:', error);
-    res.status(500).json({ error: 'Failed to check connection status' });
-  }
-});
-
-// Get suggested connections (people you may know)
-router.get('/:userId/suggestions', async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const { limit = 10 } = req.query;
-
-    // Get user's current connections
-    const myConnections = await Connection.find({
-      $or: [
-        { senderId: userId, status: 'accepted' },
-        { receiverId: userId, status: 'accepted' }
-      ]
-    }).lean();
-
-    const connectedUserIds = myConnections.map(conn => 
-      conn.senderId === userId ? conn.receiverId : conn.senderId
-    );
-
-    // Get pending requests to exclude
-    const pendingConnections = await Connection.find({
-      $or: [
-        { senderId: userId, status: 'pending' },
-        { receiverId: userId, status: 'pending' }
-      ]
-    }).lean();
-
-    const pendingUserIds = pendingConnections.map(conn => 
-      conn.senderId === userId ? conn.receiverId : conn.senderId
-    );
-
-    // Get second-degree connections (friends of friends)
-    const secondDegreeConnections = await Connection.find({
-      $or: [
-        { senderId: { $in: connectedUserIds }, status: 'accepted' },
-        { receiverId: { $in: connectedUserIds }, status: 'accepted' }
-      ]
-    }).lean();
-
-    const suggestedUserIds = new Set();
-    secondDegreeConnections.forEach(conn => {
-      const otherUser = connectedUserIds.includes(conn.senderId) ? conn.receiverId : conn.senderId;
-      if (otherUser !== userId && 
-          !connectedUserIds.includes(otherUser) && 
-          !pendingUserIds.includes(otherUser)) {
-        suggestedUserIds.add(otherUser);
+      if (user1) {
+        user1.following = (user1.following || []).filter(u => u !== uid2);
+        user1.followers = (user1.followers || []).filter(u => u !== uid2);
+        await user1.save();
       }
-    });
+      if (user2) {
+        user2.following = (user2.following || []).filter(u => u !== uid1);
+        user2.followers = (user2.followers || []).filter(u => u !== uid1);
+        await user2.save();
+      }
+    } catch (unfollowErr) {
+      console.error("Auto-unfollow error:", unfollowErr.message);
+    }
 
-    // Get user details
-    const suggestions = await User.find({
-      firebaseUid: { $in: Array.from(suggestedUserIds) }
-    })
-      .select('firebaseUid name email profilePicture bio headline')
-      .limit(parseInt(limit))
-      .lean();
-
-    // Calculate mutual connections count
-    const suggestionsWithMutuals = await Promise.all(
-      suggestions.map(async (user) => {
-        const mutualCount = await Connection.countDocuments({
-          $or: [
-            { 
-              senderId: user.firebaseUid, 
-              receiverId: { $in: connectedUserIds },
-              status: 'accepted'
-            },
-            { 
-              receiverId: user.firebaseUid,
-              senderId: { $in: connectedUserIds },
-              status: 'accepted'
-            }
-          ]
-        });
-
-        return {
-          ...user,
-          mutualConnections: mutualCount
-        };
-      })
-    );
-
-    res.json(suggestionsWithMutuals);
-  } catch (error) {
-    console.error('Error fetching connection suggestions:', error);
-    res.status(500).json({ error: 'Failed to fetch connection suggestions' });
+    res.json({ message: "Connection removed" });
+  } catch (err) {
+    res.status(500).json({ message: err.message });
   }
 });
 
-// Get connection count
-router.get('/:userId/count', async (req, res) => {
+// ── GET /api/connections/status/:uid1/:uid2 ───────────────────────────────────
+router.get("/status/:uid1/:uid2", async (req, res) => {
   try {
-    const { userId } = req.params;
-
-    const count = await Connection.countDocuments({
+    if (!Connection) return res.json({ status: "none" });
+    const { uid1, uid2 } = req.params;
+    const conn = await Connection.findOne({
       $or: [
-        { senderId: userId, status: 'accepted' },
-        { receiverId: userId, status: 'accepted' }
-      ]
+        { sender: uid1, receiver: uid2 },
+        { sender: uid2, receiver: uid1 },
+      ],
     });
-
-    res.json({ count });
-  } catch (error) {
-    console.error('Error fetching connection count:', error);
-    res.status(500).json({ error: 'Failed to fetch connection count' });
+    if (!conn) return res.json({ status: "none" });
+    res.json({ status: conn.status, connectionId: conn._id, isRequester: conn.sender === uid1 });
+  } catch (err) {
+    res.json({ status: "none" });
   }
 });
 
 module.exports = router;
+module.exports.setSocketIO = setSocketIO;

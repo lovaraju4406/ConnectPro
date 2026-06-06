@@ -1,438 +1,401 @@
 "use client";
+// PATH: src/app/page.js — REPLACE entire file
+
 import { useAuth } from "@/context/AuthContext";
 import { PostFeed } from "@/components/PostFeed";
-import { LeftSidebar } from "@/components/LeftSidebar";
-import { RightSidebar } from "@/components/RightSidebar";
+import { NavbarLayout } from "@/components/layout/NavbarLayout";
+import { Header } from "@/components/Header";
 import Link from "next/link";
-import { Button } from "@/components/Button";
-import { Footer } from "@/components/Footer";
-import { motion, useInView } from "framer-motion";
 import { useState, useEffect, useRef } from "react";
 import {
-  ArrowRight,
-  Users,
-  MessageSquare,
-  TrendingUp,
-  Briefcase,
-  ChevronDown,
-  Network,
-  Target,
-  Zap,
-  Globe,
+  ArrowRight, Users, MessageSquare, Briefcase,
+  Zap, Globe, Bot, FolderKanban, TrendingUp,
+  UserPlus, MapPin,
 } from "lucide-react";
 
-// Animated Counter Component
-const AnimatedCounter = ({ value, duration = 2, suffix = "" }) => {
+// ── Animated counter ───────────────────────────────────────────────────────────
+function AnimatedCounter({ end, suffix = "" }) {
   const [count, setCount] = useState(0);
   const ref = useRef(null);
-  const isInView = useInView(ref, { once: true, threshold: 0.3 });
+  useEffect(() => {
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      let start = 0;
+      const step = end / 60;
+      const timer = setInterval(() => {
+        start += step;
+        if (start >= end) { setCount(end); clearInterval(timer); }
+        else setCount(Math.floor(start));
+      }, 16);
+    }, { threshold: 0.3 });
+    if (ref.current) observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [end]);
+  return <span ref={ref}>{count.toLocaleString()}{suffix}</span>;
+}
+
+// ── Who to follow widget ───────────────────────────────────────────────────────
+function WhoToFollow({ currentUserId }) {
+  const [suggestions, setSuggestions] = useState([]);
 
   useEffect(() => {
-    if (!isInView) return;
+    if (!currentUserId) return;
+    fetch(`/api/connections/${currentUserId}/suggestions?limit=3`)
+      .then(r => r.ok ? r.json() : [])
+      .then(d => {
+        const arr = Array.isArray(d) ? d : Array.isArray(d?.suggestions) ? d.suggestions : [];
+        setSuggestions(arr.slice(0, 3));
+      })
+      .catch(() => {});
+  }, [currentUserId]);
 
-    // Parse the numeric value from strings like "1M+", "50K+", etc.
-    const numericValue = parseFloat(value.replace(/[^\d.]/g, ""));
-    const multiplier = value.includes("M")
-      ? 1000000
-      : value.includes("K")
-      ? 1000
-      : 1;
-    const targetValue = numericValue * multiplier;
-
-    let startTime;
-    const animate = (currentTime) => {
-      if (!startTime) startTime = currentTime;
-      const elapsed = currentTime - startTime;
-      const progress = Math.min(elapsed / (duration * 1000), 1);
-
-      // Easing function for smooth animation
-      const easeOutQuart = 1 - Math.pow(1 - progress, 4);
-      const currentCount = Math.floor(targetValue * easeOutQuart);
-
-      setCount(currentCount);
-
-      if (progress < 1) {
-        requestAnimationFrame(animate);
-      }
-    };
-
-    requestAnimationFrame(animate);
-  }, [isInView, value, duration]);
-
-  // Format the displayed number
-  const formatNumber = (num) => {
-    if (num >= 1000000) {
-      return (num / 1000000).toFixed(1) + "M";
-    } else if (num >= 1000) {
-      return (num / 1000).toFixed(0) + "K";
-    }
-    return num.toString();
-  };
+  if (suggestions.length === 0) return null;
 
   return (
-    <span ref={ref}>
-      {formatNumber(count)}
-      {suffix}
-    </span>
+    <div className="ds-card">
+      <h3 className="text-sm font-semibold text-[var(--ds-text-primary)] mb-3 flex items-center gap-2">
+        <UserPlus className="w-4 h-4 text-[var(--ds-brand)]" /> People you may know
+      </h3>
+      <div className="space-y-3">
+        {suggestions.map(item => {
+          const person = item.user || item;
+          return (
+            <div key={person.firebaseUid} className="flex items-center gap-2.5">
+              {person.profilePicture ? (
+                <img src={person.profilePicture} className="w-9 h-9 rounded-full object-cover flex-shrink-0" alt="" />
+              ) : (
+                <div className="w-9 h-9 rounded-full bg-[var(--ds-brand-muted)] flex items-center justify-center
+                                text-[var(--ds-brand)] text-xs font-semibold flex-shrink-0">
+                  {(person.name || "?").split(" ").map(w => w[0]).join("").slice(0,2).toUpperCase()}
+                </div>
+              )}
+              <div className="flex-1 min-w-0">
+                <Link href={`/profile/${person.firebaseUid}`}
+                  className="text-xs font-medium text-[var(--ds-text-primary)] hover:text-[var(--ds-brand)] truncate block">
+                  {person.name}
+                </Link>
+                <p className="text-[10px] text-[var(--ds-text-tertiary)] truncate">
+                  {person.headline || "Developer"}
+                </p>
+              </div>
+              <Link href={`/profile/${person.firebaseUid}`}
+                className="text-xs text-[var(--ds-brand)] font-medium hover:underline flex-shrink-0">
+                View
+              </Link>
+            </div>
+          );
+        })}
+      </div>
+      <Link href="/network" className="block text-center text-xs text-[var(--ds-brand)] font-medium mt-3 hover:underline">
+        See all suggestions →
+      </Link>
+    </div>
   );
-};
+}
 
+// ── Right panel ────────────────────────────────────────────────────────────────
+function FeedRightPanel({ userId }) {
+  return (
+    <div className="space-y-4">
+      {/* Trending */}
+      <div className="ds-card">
+        <h3 className="text-sm font-semibold text-[var(--ds-text-primary)] mb-3 flex items-center gap-2">
+          <TrendingUp className="w-4 h-4 text-[var(--ds-brand)]" /> Trending in Tech
+        </h3>
+        <div className="space-y-3">
+          {[
+            { tag:"#ReactJS",    count:"1,270" },
+            { tag:"#OpenAI",     count:"1,036" },
+            { tag:"#WebDev",     count:"802" },
+            { tag:"#TypeScript", count:"568" },
+            { tag:"#DevOps",     count:"334" },
+          ].map(({ tag, count }) => (
+            <div key={tag} className="flex items-center justify-between">
+              <div>
+                <p className="text-sm font-medium text-[var(--ds-brand)]">{tag}</p>
+                <p className="text-xs text-[var(--ds-text-tertiary)]">{count} developers</p>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Who to follow */}
+      <WhoToFollow currentUserId={userId} />
+
+      {/* Quick links */}
+      <div className="ds-card">
+        <h3 className="text-sm font-semibold text-[var(--ds-text-primary)] mb-3">Quick Links</h3>
+        <div className="space-y-1">
+          {[
+            { href:"/projects",      label:"Explore Projects",   icon:FolderKanban },
+            { href:"/opportunities", label:"Browse Jobs",        icon:Briefcase },
+            { href:"/communities",   label:"Join Communities",   icon:Globe },
+            { href:"/analytics",     label:"View Analytics",     icon:TrendingUp },
+          ].map(({ href, label, icon: Icon }) => (
+            <Link key={href} href={href}
+              className="flex items-center gap-2 px-2 py-2 rounded-lg text-sm
+                         text-[var(--ds-text-secondary)] hover:text-[var(--ds-brand)]
+                         hover:bg-[var(--ds-surface-2)] transition-colors">
+              <Icon className="w-4 h-4" />{label}
+            </Link>
+          ))}
+        </div>
+      </div>
+
+      {/* Footer links */}
+      <div className="px-1">
+        <p className="text-[10px] text-[var(--ds-text-tertiary)] leading-relaxed">
+          <Link href="/about" className="hover:underline">About</Link> ·{" "}
+          <Link href="/privacy" className="hover:underline">Privacy</Link> ·{" "}
+          <Link href="/terms" className="hover:underline">Terms</Link>
+        </p>
+        <p className="text-[10px] text-[var(--ds-text-tertiary)] mt-1">DevSync © 2025</p>
+      </div>
+    </div>
+  );
+}
+
+// ── Left profile panel (logged in) ─────────────────────────────────────────────
+function ProfilePanel({ userId }) {
+  const [profile, setProfile] = useState(null);
+
+  useEffect(() => {
+    if (!userId) return;
+    fetch(`/api/users/${userId}`)
+      .then(r => r.ok ? r.json() : null)
+      .then(d => d && setProfile(d))
+      .catch(() => {});
+  }, [userId]);
+
+  if (!profile) return null;
+
+  const initials = profile.name?.split(" ").map(w => w[0]).join("").slice(0,2).toUpperCase() || "U";
+
+  return (
+    <div className="ds-card text-center">
+      {/* Cover */}
+      <div className="h-14 rounded-xl mb-0 -mx-5 -mt-5 ds-gradient" />
+      {/* Avatar */}
+      <div className="flex justify-center -mt-7 mb-2">
+        {profile.profilePicture ? (
+          <img src={profile.profilePicture} alt={profile.name}
+            className="w-14 h-14 rounded-full object-cover border-3 border-[var(--ds-surface-1)]"
+            style={{ border: "3px solid var(--ds-surface-1)" }} />
+        ) : (
+          <div className="w-14 h-14 rounded-full bg-[var(--ds-brand-muted)] text-[var(--ds-brand)]
+                          flex items-center justify-center text-lg font-bold"
+            style={{ border: "3px solid var(--ds-surface-1)" }}>
+            {initials}
+          </div>
+        )}
+      </div>
+      <Link href={`/profile/${userId}`}>
+        <p className="font-semibold text-[var(--ds-text-primary)] text-sm hover:text-[var(--ds-brand)] transition-colors">
+          {profile.name}
+        </p>
+      </Link>
+      <p className="text-xs text-[var(--ds-text-secondary)] mt-0.5 px-2 line-clamp-2">
+        {profile.headline || "Developer"}
+      </p>
+      {profile.location && (
+        <p className="text-xs text-[var(--ds-text-tertiary)] flex items-center justify-center gap-1 mt-1">
+          <MapPin className="w-3 h-3" />{profile.location}
+        </p>
+      )}
+
+      <div className="border-t border-[var(--ds-border-subtle)] mt-3 pt-3 grid grid-cols-2 gap-2 text-center">
+        <div>
+          <p className="text-sm font-semibold text-[var(--ds-text-primary)]">
+            {profile.followers?.length || 0}
+          </p>
+          <p className="text-[10px] text-[var(--ds-text-tertiary)]">Followers</p>
+        </div>
+        <div>
+          <p className="text-sm font-semibold text-[var(--ds-text-primary)]">
+            {profile.profileViews || 0}
+          </p>
+          <p className="text-[10px] text-[var(--ds-text-tertiary)]">Profile views</p>
+        </div>
+      </div>
+
+      {profile.isOpenToWork && (
+        <div className="mt-3 px-2 py-1.5 rounded-lg text-xs font-medium
+                        bg-green-50 text-green-700 border border-green-200">
+          🟢 Open to work
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Landing page ───────────────────────────────────────────────────────────────
+function LandingPage() {
+  const features = [
+    { icon:Users,         title:"Developer Network",   desc:"Connect with 50,000+ developers. Find collaborators, mentors, and friends in tech." },
+    { icon:FolderKanban,  title:"Project Showcase",    desc:"Show off your work. Link GitHub repos, live demos, and attract contributors." },
+    { icon:Briefcase,     title:"Opportunities",       desc:"Jobs, internships, and freelance gigs posted directly by developers and startups." },
+    { icon:MessageSquare, title:"Real-time Messaging", desc:"Chat with connections instantly with typing indicators and online presence." },
+    { icon:Globe,         title:"Communities",         desc:"Join topic-based groups. React, DevOps, AI/ML — find your people." },
+    { icon:TrendingUp,    title:"Analytics",           desc:"Track profile views, follower growth, post engagement, and more." },
+  ];
+  const stats = [
+    { end:50000, suffix:"+", label:"Developers" },
+    { end:12000, suffix:"+", label:"Projects" },
+    { end:3500,  suffix:"+", label:"Job Posts" },
+    { end:98,    suffix:"%", label:"Love DevSync" },
+  ];
+
+  return (
+    <div className="min-h-screen bg-[var(--ds-surface-2)]">
+      <Header />
+
+      {/* Hero */}
+      <section className="relative overflow-hidden py-24 px-4">
+        <div className="absolute inset-0 pointer-events-none">
+          <div className="absolute top-0 left-1/4 w-96 h-96 rounded-full opacity-10 blur-3xl"
+            style={{ background:"var(--ds-brand)" }} />
+          <div className="absolute bottom-0 right-1/4 w-96 h-96 rounded-full opacity-10 blur-3xl"
+            style={{ background:"var(--ds-cyan)" }} />
+        </div>
+        <div className="max-w-4xl mx-auto text-center relative">
+          <span className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-sm font-medium mb-6
+                           bg-[var(--ds-brand-muted)] text-[var(--ds-brand)] border border-[var(--ds-brand)]/20">
+            <Zap className="w-3.5 h-3.5" /> Built for Developers
+          </span>
+          <h1 className="text-5xl lg:text-7xl font-bold text-[var(--ds-text-primary)] mb-6 leading-tight">
+            Where Developers{" "}
+            <span className="ds-gradient-text">Connect & Build</span>
+          </h1>
+          <p className="text-xl text-[var(--ds-text-secondary)] mb-10 max-w-2xl mx-auto leading-relaxed">
+            Network with developers, showcase your projects, find collaborators,
+            and accelerate your career — all in one platform.
+          </p>
+          <div className="flex flex-col sm:flex-row gap-4 justify-center">
+            <Link href="/auth/register" className="ds-btn ds-btn-primary text-base px-8 py-3 gap-2">
+              Get started free <ArrowRight className="w-4 h-4" />
+            </Link>
+            <Link href="/auth/login" className="ds-btn ds-btn-secondary text-base px-8 py-3">
+              Sign in
+            </Link>
+          </div>
+        </div>
+      </section>
+
+      {/* Stats */}
+      <section className="py-16 px-4 bg-[var(--ds-surface-1)] border-y border-[var(--ds-border-subtle)]">
+        <div className="max-w-4xl mx-auto grid grid-cols-2 md:grid-cols-4 gap-8 text-center">
+          {stats.map(({ end, suffix, label }) => (
+            <div key={label}>
+              <div className="text-4xl font-bold ds-gradient-text mb-1">
+                <AnimatedCounter end={end} suffix={suffix} />
+              </div>
+              <div className="text-sm text-[var(--ds-text-secondary)]">{label}</div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Features */}
+      <section className="py-24 px-4">
+        <div className="max-w-6xl mx-auto">
+          <div className="text-center mb-16">
+            <h2 className="text-4xl font-bold text-[var(--ds-text-primary)] mb-4">
+              Everything a developer needs
+            </h2>
+            <p className="text-lg text-[var(--ds-text-secondary)] max-w-2xl mx-auto">
+              Built by developers, for developers. Every feature designed around how tech people actually work.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+            {features.map(({ icon: Icon, title, desc }) => (
+              <div key={title} className="ds-card hover:border-[var(--ds-brand)]/40 transition-colors group">
+                <div className="w-10 h-10 rounded-xl flex items-center justify-center mb-4
+                                bg-[var(--ds-brand-muted)] group-hover:bg-[var(--ds-brand)] transition-colors">
+                  <Icon className="w-5 h-5 text-[var(--ds-brand)] group-hover:text-white transition-colors" />
+                </div>
+                <h3 className="font-semibold text-[var(--ds-text-primary)] mb-2">{title}</h3>
+                <p className="text-sm text-[var(--ds-text-secondary)] leading-relaxed">{desc}</p>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* CTA */}
+      <section className="py-24 px-4 bg-[var(--ds-surface-1)] border-t border-[var(--ds-border-subtle)]">
+        <div className="max-w-3xl mx-auto text-center">
+          <h2 className="text-4xl font-bold text-[var(--ds-text-primary)] mb-4">
+            Ready to join the community?
+          </h2>
+          <p className="text-lg text-[var(--ds-text-secondary)] mb-8">
+            Join thousands of developers building, connecting, and growing together.
+          </p>
+          <Link href="/auth/register" className="ds-btn ds-btn-primary text-base px-10 py-3 gap-2">
+            Create your free account <ArrowRight className="w-4 h-4" />
+          </Link>
+        </div>
+      </section>
+
+      {/* Footer */}
+      <footer className="border-t border-[var(--ds-border-subtle)] py-8 px-4 bg-[var(--ds-surface-1)]">
+        <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
+          <div className="flex items-center gap-2">
+            <div className="w-7 h-7 rounded-lg flex items-center justify-center text-white font-bold text-xs"
+              style={{ background:"linear-gradient(135deg, #7c3aed, #06b6d4)" }}>DS</div>
+            <span className="font-bold text-[var(--ds-text-primary)]">
+              Dev<span className="text-[var(--ds-brand)]">Sync</span>
+            </span>
+          </div>
+          <p className="text-xs text-[var(--ds-text-tertiary)]">© 2025 DevSync. All rights reserved.</p>
+          <div className="flex gap-4 text-xs text-[var(--ds-text-tertiary)]">
+            <Link href="/privacy" className="hover:text-[var(--ds-brand)]">Privacy</Link>
+            <Link href="/terms"   className="hover:text-[var(--ds-brand)]">Terms</Link>
+          </div>
+        </div>
+      </footer>
+    </div>
+  );
+}
+
+// ── Main export ────────────────────────────────────────────────────────────────
 export default function Home() {
   const { user, loading } = useAuth();
 
   if (loading) {
     return (
-      <div className="container mx-auto px-4 py-8">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto"></div>
-          <p className="mt-4 text-gray-600">Loading...</p>
-        </div>
+      <div className="flex items-center justify-center min-h-screen bg-[var(--ds-surface-2)]">
+        <div className="w-12 h-12 rounded-xl flex items-center justify-center text-white font-bold text-lg animate-pulse"
+          style={{ background:"linear-gradient(135deg, #7c3aed, #06b6d4)" }}>DS</div>
       </div>
     );
   }
 
-  if (!user) {
-    return (
-      <div className="min-h-screen bg-gradient-to-br from-blue-50 via-white to-purple-50 relative overflow-hidden">
-        {/* Hero Section */}
-        <section className="relative overflow-hidden ">
-          <div className="inset-0 bg-gradient-to-r from-blue-600/10 to-purple-600/10">
-            <div className="container mx-auto px-4 pt-20 pb-32  max-w-7xl">
-              <div className="grid lg:grid-cols-2 gap-12 items-center">
-                <motion.div
-                  initial={{ opacity: 0, x: -50 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  transition={{ duration: 0.8 }}
-                  className="space-y-8"
-                >
-                  <div className="space-y-4">
-                    <motion.h1
-                      className="text-5xl lg:text-7xl font-bold text-gray-900 leading-tight"
-                      initial={{ opacity: 0, y: 20 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ delay: 0.2, duration: 0.8 }}
-                    >
-                      Welcome to your professional network
-                    </motion.h1>
-                    <motion.p
-                      className="text-xl text-gray-600 leading-relaxed max-w-lg"
-                      initial={{ opacity: 0, y: 20 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ delay: 0.4, duration: 0.8 }}
-                    >
-                      Connect with industry leaders, share your expertise, and
-                      discover opportunities that shape your career journey.
-                    </motion.p>
-                  </div>
-
-                  <motion.div
-                    className="flex flex-col sm:flex-row gap-4"
-                    initial={{ opacity: 0, y: 20 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ delay: 0.6, duration: 0.8 }}
-                  >
-                    <Button
-                      size="lg"
-                      className="bg-gradient-to-bl from-[#f7f5b2] via-[#bad4f9] to-[#5e89ef] px-8 py-4 text-lg text-gray-600 hover:from-[#f5f3a8] hover:via-[#a8d0f7] hover:to-[#4a7ce8] cursor-pointer"
-                    >
-                      <Link href="/auth/register">
-                        <span className="font-semibold">
-                          Join now - it&apos;s free
-                        </span>
-                      </Link>
-                      <ArrowRight className="ml-2 h-5 w-5 group-hover:translate-x-1 transition-transform font-semibold" />
-                    </Button>
-
-                    <Button
-                      variant="outline"
-                      size="lg"
-                      className="px-8 py-4 text-lg text-gray-900 border-2 hover:bg-gray-50 cursor-pointer"
-                    >
-                      <Link href="/auth/login">
-                        <span className="font-semibold">Sign in</span>
-                      </Link>
-                    </Button>
-                  </motion.div>
-
-                  <div
-                    className="flex items-center gap-6 text-sm text-gray-500"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    transition={{ delay: 0.8, duration: 0.8 }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <Users className="h-4 w-4" />
-                      <span>1M+ professionals</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Briefcase className="h-4 w-4" />
-                      <span>50K+ companies</span>
-                    </div>
-                  </div>
-                </motion.div>
-
-                <motion.div
-                  initial={{ opacity: 0, x: 50 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  transition={{ duration: 1, delay: 0.3 }}
-                  className="relative"
-                >
-                  <div className="relative z-10 bg-white rounded-2xl shadow-2xl p-8 border">
-                    <div className="space-y-6">
-                      <div className="flex items-center gap-3">
-                        <div className="h-12 w-12 bg-gradient-to-r from-blue-600 to-purple-600 rounded-full flex items-center justify-center">
-                          <Users className="h-6 w-6 text-white" />
-                        </div>
-                        <div>
-                          <h3 className="font-semibold text-gray-900">
-                            Professional Network
-                          </h3>
-                          <p className="text-gray-600 text-sm">
-                            Connect with industry experts
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <div className="h-12 w-12 bg-gradient-to-r from-green-600 to-teal-600 rounded-full flex items-center justify-center">
-                          <MessageSquare className="h-6 w-6 text-white" />
-                        </div>
-                        <div>
-                          <h3 className="font-semibold text-gray-900">
-                            Share Insights
-                          </h3>
-                          <p className="text-gray-600 text-sm">
-                            Post updates and engage
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <div className="h-12 w-12 bg-gradient-to-r from-orange-600 to-red-600 rounded-full flex items-center justify-center">
-                          <TrendingUp className="h-6 w-6 text-white" />
-                        </div>
-                        <div>
-                          <h3 className="font-semibold text-gray-900">
-                            Grow Your Career
-                          </h3>
-                          <p className="text-gray-600 text-sm">
-                            Discover new opportunities
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="absolute -top-4 -right-4 h-24 w-24 bg-gradient-to-r from-blue-600 to-purple-600 rounded-full opacity-20"></div>
-                  <div className="absolute -bottom-4 -left-4 h-16 w-16 bg-gradient-to-r from-green-600 to-teal-600 rounded-full opacity-20"></div>
-                </motion.div>
-              </div>
-            </div>
-          </div>
-
-          <motion.div
-            className="absolute bottom-8 left-1/2 transform -translate-x-1/2"
-            animate={{ y: [0, 10, 0] }}
-            transition={{ repeat: Infinity, duration: 2 }}
-          >
-            <ChevronDown className="h-6 w-6 text-gray-400" />
-          </motion.div>
-        </section>
-
-        {/* Features Section */}
-        <section className="py-24 bg-white">
-          <div className="container mx-auto px-4  max-w-7xl">
-            <motion.div
-              className="text-center mb-16"
-              initial={{ opacity: 0, y: 30 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.8 }}
-              viewport={{ once: true }}
-            >
-              <h2 className="text-4xl lg:text-5xl font-bold text-gray-900 mb-4">
-                Join millions of professionals
-              </h2>
-              <p className="text-xl text-gray-600 max-w-3xl mx-auto">
-                Discover why professionals choose our platform to build
-                meaningful connections and advance their careers.
-              </p>
-            </motion.div>
-
-            <div className="grid md:grid-cols-2 lg:grid-cols-4 gap-8">
-              {[
-                {
-                  icon: Network,
-                  title: "Build Your Network",
-                  description:
-                    "Connect with like-minded professionals and industry leaders worldwide",
-                  color: "from-blue-600 to-blue-700",
-                },
-                {
-                  icon: Target,
-                  title: "Targeted Opportunities",
-                  description:
-                    "Discover personalized job opportunities and career advancement paths",
-                  color: "from-green-600 to-green-700",
-                },
-                {
-                  icon: Zap,
-                  title: "Instant Insights",
-                  description:
-                    "Share your expertise and stay updated with industry trends",
-                  color: "from-purple-600 to-purple-700",
-                },
-                {
-                  icon: Globe,
-                  title: "Global Reach",
-                  description:
-                    "Connect with professionals from companies around the world",
-                  color: "from-orange-600 to-orange-700",
-                },
-              ].map((feature, index) => (
-                <motion.div
-                  key={index}
-                  className="group"
-                  initial={{ opacity: 0, y: 30 }}
-                  whileInView={{ opacity: 1, y: 0 }}
-                  transition={{ duration: 0.8, delay: index * 0.1 }}
-                  viewport={{ once: true }}
-                >
-                  <div className="bg-white rounded-xl p-6 shadow-lg hover:shadow-xl transition-all duration-300 group-hover:transform group-hover:scale-105 border border-gray-100">
-                    <div
-                      className={`h-12 w-12 bg-gradient-to-r ${feature.color} rounded-lg flex items-center justify-center mb-4 group-hover:scale-110 transition-transform`}
-                    >
-                      <feature.icon className="h-6 w-6 text-white" />
-                    </div>
-                    <h3 className="text-xl font-semibold text-gray-900 mb-2">
-                      {feature.title}
-                    </h3>
-                    <p className="text-gray-600">{feature.description}</p>
-                  </div>
-                </motion.div>
-              ))}
-            </div>
-          </div>
-        </section>
-
-        {/* Stats Section with Animated Counters */}
-        <section className="py-24 bg-gradient-to-r from-[#eeeeee] via-[#efefef] to-[#b4b4b4]">
-          <div className="container mx-auto px-4 max-w-7xl">
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-8 text-center text-black">
-              {[
-                { number: "1M+", label: "Active Users", duration: 2.5 },
-                { number: "50K+", label: "Companies", duration: 2.0 },
-                { number: "100K+", label: "Daily Posts", duration: 2.8 },
-                { number: "5M+", label: "Connections Made", duration: 3.0 },
-              ].map((stat, index) => (
-                <motion.div
-                  key={index}
-                  initial={{ opacity: 0, scale: 0.5 }}
-                  whileInView={{ opacity: 1, scale: 1 }}
-                  transition={{ duration: 0.6, delay: index * 0.1 }}
-                  viewport={{ once: true }}
-                  className="group"
-                >
-                  <motion.div
-                    className="text-4xl lg:text-5xl font-bold mb-2 text-gray-900 bg-clip-text"
-                    whileHover={{ scale: 1.05 }}
-                    transition={{ type: "spring", stiffness: 300 }}
-                  >
-                    <AnimatedCounter
-                      value={stat.number}
-                      duration={stat.duration}
-                      suffix={stat.number.includes("+") ? "+" : ""}
-                    />
-                  </motion.div>
-                  <motion.div
-                    className="text-gray-600 font-medium"
-                    initial={{ opacity: 0, y: 10 }}
-                    whileInView={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.6, delay: index * 0.1 + 0.3 }}
-                    viewport={{ once: true }}
-                  >
-                    {stat.label}
-                  </motion.div>
-                </motion.div>
-              ))}
-            </div>
-          </div>
-        </section>
-
-        {/* CTA Section */}
-        <section className="py-24 bg-gray-50">
-          <div className="container mx-auto px-4 text-center  max-w-7xl">
-            <motion.div
-              initial={{ opacity: 0, y: 30 }}
-              whileInView={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.8 }}
-              viewport={{ once: true }}
-              className="max-w-4xl mx-auto"
-            >
-              <h2 className="text-4xl lg:text-5xl font-bold text-gray-900 mb-6">
-                Ready to shape your professional story?
-              </h2>
-              <p className="text-xl text-gray-600 mb-8 leading-relaxed">
-                Join thousands of professionals who are already building their
-                network and advancing their careers on our platform.
-              </p>
-              <div className="flex flex-col sm:flex-row gap-4 justify-center">
-                <Link href="/auth/register">
-                  <Button
-                    size="lg"
-                    className="group bg-gradient-to-bl from-[#f7f5b2] via-[#bad4f9] to-[#5e89ef] px-8 py-4 text-lg text-gray-600"
-                  >
-                    Get started today
-                    <ArrowRight className="ml-2 h-5 w-5 group-hover:translate-x-1 transition-transform" />
-                  </Button>
-                </Link>
-                <Link href="/auth/login">
-                  <Button
-                    variant="outline"
-                    size="lg"
-                    className="px-8 py-4 text-lg border-2 text-gray-900 hover:bg-gray-50"
-                  >
-                    Already have an account?
-                  </Button>
-                </Link>
-              </div>
-            </motion.div>
-          </div>
-        </section>
-
-        {/* Footer - only on homepage */}
-        <Footer />
-      </div>
-    );
-  }
+  if (!user) return <LandingPage />;
 
   return (
-    <div className="min-h-screen bg-white">
-      <div className="container mx-auto px-4 py-6">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 max-w-7xl mx-auto">
-          {/* Left Sidebar - Hidden on mobile and tablet, visible on large screens */}
-          <div className="hidden lg:block lg:col-span-3">
-            <div className="sticky top-6">
-              <LeftSidebar />
-            </div>
+    <NavbarLayout>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Left — profile panel */}
+        <div className="hidden lg:block lg:col-span-3">
+          <div className="sticky top-20">
+            <ProfilePanel userId={user.uid} />
           </div>
+        </div>
 
-          {/* Main Content - Full width on mobile/tablet, reduced width on large screens */}
-          <div className="col-span-1 lg:col-span-6">
-            <motion.div
-              initial={{ opacity: 0, y: 20 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.6 }}
-              className="space-y-6"
-            >
-              <PostFeed />
-            </motion.div>
-          </div>
+        {/* Center — feed */}
+        <div className="lg:col-span-6">
+          <PostFeed />
+        </div>
 
-          {/* Right Sidebar - Hidden on mobile and tablet, visible on large screens */}
-          <div className="hidden lg:block lg:col-span-3">
-            <div className="sticky top-6">
-              <RightSidebar />
-            </div>
+        {/* Right — widgets */}
+        <div className="hidden lg:block lg:col-span-3">
+          <div className="sticky top-20">
+            <FeedRightPanel userId={user.uid} />
           </div>
         </div>
       </div>
-    </div>
+    </NavbarLayout>
   );
 }

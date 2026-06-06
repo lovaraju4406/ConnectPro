@@ -1,7 +1,16 @@
+// server/routes/posts.js - ENHANCED WITH NOTIFICATIONS
 const express = require("express");
 const router = express.Router();
 const Post = require("../models/Post");
 const { v4: uuidv4 } = require("uuid");
+const { createNotification } = require('../services/notificationService');
+
+// Socket.IO instance will be injected
+let io;
+
+router.setSocketIO = (socketIO) => {
+  io = socketIO;
+};
 
 // Get all posts or posts by user
 router.get("/", async (req, res) => {
@@ -22,14 +31,11 @@ router.get("/search", async (req, res) => {
   try {
     const { q } = req.query;
 
-    // console.log("Post search query:", q); // Debug log
-
     if (!q || q.trim().length < 2) {
       return res.json([]);
     }
 
     const searchQuery = q.trim();
-    // console.log("Searching for posts with content containing:", searchQuery);
 
     // Search posts by content (case-insensitive)
     const posts = await Post.find({
@@ -38,7 +44,6 @@ router.get("/search", async (req, res) => {
       .sort({ timestamp: -1 })
       .limit(10);
 
-    // console.log(`Found ${posts.length} posts`);
     res.json(posts);
   } catch (error) {
     console.error("Error searching posts:", error);
@@ -90,13 +95,24 @@ router.post("/", async (req, res) => {
     });
 
     await post.save();
+    
+    // Check for mentions in content (@username)
+    const mentionRegex = /@(\w+)/g;
+    const mentions = content.match(mentionRegex);
+    
+    if (mentions && io) {
+      // In a real app, you'd look up user IDs by username
+      // For now, this is a placeholder for the mention feature
+      console.log('Post contains mentions:', mentions);
+    }
+    
     res.status(201).json(post);
   } catch (error) {
     res.status(400).json({ message: error.message });
   }
 });
 
-// Like/Unlike post
+// Like/Unlike post - WITH NOTIFICATION
 router.post("/:postId/like", async (req, res) => {
   try {
     const { postId } = req.params;
@@ -116,6 +132,8 @@ router.post("/:postId/like", async (req, res) => {
       (like) => like.userId === userId
     );
 
+    const wasLiked = existingLikeIndex > -1;
+
     if (existingLikeIndex > -1) {
       // Unlike the post
       post.likes.splice(existingLikeIndex, 1);
@@ -128,11 +146,24 @@ router.post("/:postId/like", async (req, res) => {
         timestamp: new Date(),
       });
       post.likeCount += 1;
+
+      // 🔔 CREATE NOTIFICATION for post author
+      if (post.authorId !== userId) {
+        await createNotification({
+          userId: post.authorId,
+          type: 'post_like',
+          actorId: userId,
+          relatedId: postId,
+          relatedType: 'post',
+          io
+        });
+      }
     }
 
     await post.save();
+    
     res.json({
-      liked: existingLikeIndex === -1,
+      liked: !wasLiked,
       likeCount: post.likeCount,
       likes: post.likes,
     });
@@ -142,7 +173,7 @@ router.post("/:postId/like", async (req, res) => {
   }
 });
 
-// Add comment to post
+// Add comment to post - WITH NOTIFICATION
 router.post("/:postId/comment", async (req, res) => {
   try {
     const { postId } = req.params;
@@ -168,8 +199,21 @@ router.post("/:postId/comment", async (req, res) => {
     post.commentCount += 1;
     await post.save();
 
+    // 🔔 CREATE NOTIFICATION for post author
+    if (post.authorId !== authorId) {
+      await createNotification({
+        userId: post.authorId,
+        type: 'post_comment',
+        actorId: authorId,
+        relatedId: postId,
+        relatedType: 'post',
+        io
+      });
+    }
+
     // Return the newly added comment with its ID
     const addedComment = post.comments[post.comments.length - 1];
+    
     res.status(201).json({
       comment: addedComment,
       commentCount: post.commentCount,
@@ -218,7 +262,7 @@ router.delete("/:postId/comment/:commentId", async (req, res) => {
   }
 });
 
-// Share post
+// Share post - WITH NOTIFICATION
 router.post("/:postId/share", async (req, res) => {
   try {
     const { postId } = req.params;
@@ -247,6 +291,18 @@ router.post("/:postId/share", async (req, res) => {
       });
       post.shareCount += 1;
       await post.save();
+
+      // 🔔 CREATE NOTIFICATION for post author
+      if (post.authorId !== userId) {
+        await createNotification({
+          userId: post.authorId,
+          type: 'post_share',
+          actorId: userId,
+          relatedId: postId,
+          relatedType: 'post',
+          io
+        });
+      }
     }
 
     // Generate shareable URL

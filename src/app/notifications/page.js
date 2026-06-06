@@ -1,262 +1,142 @@
-'use client';
+"use client";
+// PATH: src/app/notifications/page.js — REPLACE existing file
 
-import { useState, useEffect } from 'react';
-import { useAuth } from '@/context/AuthContext';
-import { useRouter } from 'next/navigation';
-import { 
-  Bell, UserPlus, Heart, MessageCircle, Share2, 
-  Briefcase, Check, Trash2 
-} from 'lucide-react';
-import Link from 'next/link';
+import { useState, useEffect } from "react";
+import { useAuth } from "@/context/AuthContext";
+import { NavbarLayout } from "@/components/layout/NavbarLayout";
+import Link from "next/link";
+import { Bell, UserPlus, Heart, MessageCircle, Share2, Briefcase, Check, Trash2 } from "lucide-react";
+
+function timeAgo(d) {
+  const s = Math.floor((new Date() - new Date(d)) / 1000);
+  if (s < 60) return "Just now";
+  if (s < 3600) return `${Math.floor(s/60)}m ago`;
+  if (s < 86400) return `${Math.floor(s/3600)}h ago`;
+  return `${Math.floor(s/86400)}d ago`;
+}
+
+const ICON_MAP = {
+  connection_request:  { icon:UserPlus,      color:"bg-blue-100 text-blue-600" },
+  connection_accepted: { icon:UserPlus,      color:"bg-green-100 text-green-600" },
+  post_like:           { icon:Heart,         color:"bg-red-100 text-red-500" },
+  post_comment:        { icon:MessageCircle, color:"bg-violet-100 text-violet-600" },
+  post_share:          { icon:Share2,        color:"bg-cyan-100 text-cyan-600" },
+  job_application:     { icon:Briefcase,     color:"bg-orange-100 text-orange-600" },
+  message:             { icon:MessageCircle, color:"bg-indigo-100 text-indigo-600" },
+};
 
 export default function NotificationsPage() {
   const { user } = useAuth();
-  const router = useRouter();
   const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [filter, setFilter] = useState('all');
+  const [filter,  setFilter]  = useState("all");
+
+  const toArray = d => Array.isArray(d) ? d : Array.isArray(d?.notifications) ? d.notifications : Array.isArray(d?.data) ? d.data : [];
 
   useEffect(() => {
-    if (user) {
-      fetchNotifications();
-    }
+    if (!user) return;
+    const load = async () => {
+      setLoading(true);
+      try {
+        const url = filter === "unread" ? `/api/notifications/${user.uid}?unreadOnly=true` : `/api/notifications/${user.uid}`;
+        const res  = await fetch(url);
+        const data = await res.json();
+        setNotifications(toArray(data));
+      } catch { setNotifications([]); }
+      finally { setLoading(false); }
+    };
+    load();
   }, [user, filter]);
 
-  const fetchNotifications = async () => {
-    try {
-      setLoading(true);
-      const url = filter === 'unread'
-        ? `${process.env.NEXT_PUBLIC_API_URL}/notifications/${user.uid}?unreadOnly=true`
-        : `${process.env.NEXT_PUBLIC_API_URL}/notifications/${user.uid}`;
-      
-      const response = await fetch(url);
-      const data = await response.json();
-      setNotifications(data.notifications || []);
-    } catch (error) {
-      console.error('Error fetching notifications:', error);
-    } finally {
-      setLoading(false);
-    }
+  const markRead = async (id) => {
+    await fetch(`/api/notifications/${id}/read`, { method:"PUT" }).catch(()=>{});
+    setNotifications(p => p.map(n => n._id===id ? {...n, isRead:true} : n));
   };
 
-  const markAsRead = async (notificationId) => {
-    try {
-      await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/notifications/${notificationId}/read`,
-        { method: 'PUT' }
-      );
-      fetchNotifications();
-    } catch (error) {
-      console.error('Error marking notification as read:', error);
-    }
+  const markAllRead = async () => {
+    await fetch(`/api/notifications/${user.uid}/read-all`, { method:"PUT" }).catch(()=>{});
+    setNotifications(p => p.map(n => ({...n, isRead:true})));
   };
 
-  const markAllAsRead = async () => {
-    try {
-      await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/notifications/${user.uid}/read-all`,
-        { method: 'PUT' }
-      );
-      fetchNotifications();
-    } catch (error) {
-      console.error('Error marking all as read:', error);
-    }
+  const del = async (id) => {
+    await fetch(`/api/notifications/${id}?userId=${user.uid}`, { method:"DELETE" }).catch(()=>{});
+    setNotifications(p => p.filter(n => n._id !== id));
   };
 
-  const deleteNotification = async (notificationId) => {
-    try {
-      await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/notifications/${notificationId}?userId=${user.uid}`,
-        { method: 'DELETE' }
-      );
-      fetchNotifications();
-    } catch (error) {
-      console.error('Error deleting notification:', error);
-    }
-  };
-
-  const getNotificationIcon = (type) => {
-    const iconClass = "w-6 h-6";
-    switch (type) {
-      case 'connection_request':
-      case 'connection_accepted':
-        return <UserPlus className={iconClass} />;
-      case 'post_like':
-        return <Heart className={iconClass} />;
-      case 'post_comment':
-        return <MessageCircle className={iconClass} />;
-      case 'post_share':
-        return <Share2 className={iconClass} />;
-      case 'job_application':
-      case 'job_status_update':
-        return <Briefcase className={iconClass} />;
-      case 'message':
-        return <MessageCircle className={iconClass} />;
-      default:
-        return <Bell className={iconClass} />;
-    }
-  };
-
-  const formatTimeAgo = (date) => {
-    const seconds = Math.floor((new Date() - new Date(date)) / 1000);
-    const intervals = {
-      year: 31536000,
-      month: 2592000,
-      week: 604800,
-      day: 86400,
-      hour: 3600,
-      minute: 60
-    };
-
-    for (const [unit, secondsInUnit] of Object.entries(intervals)) {
-      const interval = Math.floor(seconds / secondsInUnit);
-      if (interval >= 1) {
-        return `${interval} ${unit}${interval !== 1 ? 's' : ''} ago`;
-      }
-    }
-    return 'Just now';
-  };
-
-  if (!user) {
-    router.push('/auth/login');
-    return null;
-  }
+  const unread = notifications.filter(n => !n.isRead).length;
 
   return (
-    <div className="min-h-screen bg-gray-50">
-      
-      <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Header */}
-        <div className="mb-8">
-          <div className="flex items-center justify-between mb-6">
-            <h1 className="text-3xl font-bold text-gray-900">Notifications</h1>
-            {notifications.some(n => !n.isRead) && (
-              <button
-                onClick={markAllAsRead}
-                className="flex items-center gap-2 px-4 py-2 text-blue-600 hover:bg-blue-50 rounded-lg transition"
-              >
-                <Check className="w-4 h-4" />
-                Mark all as read
-              </button>
-            )}
+    <NavbarLayout>
+      <div className="max-w-2xl mx-auto">
+        <div className="flex items-center justify-between mb-6">
+          <div>
+            <h1 className="text-2xl font-bold text-[var(--ds-text-primary)]">Notifications</h1>
+            {unread > 0 && <p className="text-sm text-[var(--ds-text-secondary)] mt-0.5">{unread} unread</p>}
           </div>
-
-          {/* Filters */}
-          <div className="flex gap-4 border-b">
-            <button
-              onClick={() => setFilter('all')}
-              className={`pb-4 px-4 font-medium transition ${
-                filter === 'all'
-                  ? 'text-blue-600 border-b-2 border-blue-600'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              All
+          {unread > 0 && (
+            <button onClick={markAllRead} className="ds-btn ds-btn-ghost text-sm gap-1.5 text-[var(--ds-brand)]">
+              <Check className="w-4 h-4" /> Mark all read
             </button>
-            <button
-              onClick={() => setFilter('unread')}
-              className={`pb-4 px-4 font-medium transition ${
-                filter === 'unread'
-                  ? 'text-blue-600 border-b-2 border-blue-600'
-                  : 'text-gray-600 hover:text-gray-900'
-              }`}
-            >
-              Unread
-            </button>
-          </div>
+          )}
         </div>
 
-        {/* Notifications List */}
+        <div className="flex gap-1 p-1 bg-[var(--ds-surface-3)] rounded-xl mb-6">
+          {[["all","All"],["unread","Unread"]].map(([id,label]) => (
+            <button key={id} onClick={() => setFilter(id)}
+              className={`flex-1 py-2 rounded-lg text-sm font-medium transition-all ${filter===id ? "bg-[var(--ds-surface-1)] text-[var(--ds-brand)] shadow-sm" : "text-[var(--ds-text-secondary)]"}`}>
+              {label}
+              {id==="unread" && unread>0 && <span className="ml-1.5 text-[10px] bg-[var(--ds-brand)] text-white px-1.5 py-0.5 rounded-full">{unread}</span>}
+            </button>
+          ))}
+        </div>
+
         {loading ? (
-          <div className="text-center py-12">
-            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto"></div>
-          </div>
-        ) : notifications.length === 0 ? (
-          <div className="text-center py-12 bg-white rounded-lg shadow-sm">
-            <Bell className="w-16 h-16 text-gray-400 mx-auto mb-4" />
-            <h3 className="text-xl font-semibold text-gray-900 mb-2">
-              No notifications yet
-            </h3>
-            <p className="text-gray-600">
-              When you get notifications, they'll show up here
-            </p>
-          </div>
-        ) : (
           <div className="space-y-2">
-            {notifications.map((notification) => (
-              <div
-                key={notification._id}
-                className={`bg-white rounded-lg shadow-sm p-4 hover:shadow-md transition ${
-                  !notification.isRead ? 'border-l-4 border-blue-600' : ''
-                }`}
-              >
-                <div className="flex gap-4">
-                  {/* Actor Avatar */}
-                  <div className="flex-shrink-0">
-                    {notification.actorAvatar ? (
-                      <img
-                        src={notification.actorAvatar}
-                        alt={notification.actorName}
-                        className="w-12 h-12 rounded-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-12 h-12 rounded-full bg-blue-100 flex items-center justify-center text-blue-600">
-                        {getNotificationIcon(notification.type)}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Content */}
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <p className="text-gray-900">
-                          <span className="font-semibold">
-                            {notification.actorName}
-                          </span>{' '}
-                          {notification.message}
-                        </p>
-                        <p className="text-sm text-gray-500 mt-1">
-                          {formatTimeAgo(notification.createdAt)}
-                        </p>
-                      </div>
-
-                      <div className="flex gap-2">
-                        {!notification.isRead && (
-                          <button
-                            onClick={() => markAsRead(notification._id)}
-                            className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition"
-                            title="Mark as read"
-                          >
-                            <Check className="w-4 h-4" />
-                          </button>
-                        )}
-                        <button
-                          onClick={() => deleteNotification(notification._id)}
-                          className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition"
-                          title="Delete"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Action Link */}
-                    {notification.actionUrl && (
-                      <Link
-                        href={notification.actionUrl}
-                        className="inline-block mt-2 text-sm text-blue-600 hover:underline"
-                      >
-                        View
-                      </Link>
-                    )}
-                  </div>
-                </div>
+            {[...Array(5)].map((_,i) => (
+              <div key={i} className="ds-card flex gap-4 animate-pulse">
+                <div className="w-12 h-12 rounded-full ds-skeleton flex-shrink-0" />
+                <div className="flex-1 space-y-2"><div className="h-3 ds-skeleton rounded w-3/4" /><div className="h-3 ds-skeleton rounded w-1/2" /></div>
               </div>
             ))}
           </div>
+        ) : notifications.length === 0 ? (
+          <div className="ds-card text-center py-16">
+            <Bell className="w-14 h-14 text-[var(--ds-text-tertiary)] mx-auto mb-3" />
+            <p className="font-semibold text-[var(--ds-text-primary)] mb-1">{filter==="unread" ? "No unread notifications" : "No notifications yet"}</p>
+            <p className="text-sm text-[var(--ds-text-tertiary)]">When you get notifications, they'll show up here</p>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {notifications.map(n => {
+              const cfg  = ICON_MAP[n.type] || { icon:Bell, color:"bg-[var(--ds-surface-3)] text-[var(--ds-text-tertiary)]" };
+              const Icon = cfg.icon;
+              return (
+                <div key={n._id} className={`ds-card flex gap-4 transition-all ${!n.isRead ? "border-l-4 border-[var(--ds-brand)] bg-[var(--ds-brand-muted)]/20" : ""}`}>
+                  <div className="flex-shrink-0">
+                    {n.actorAvatar
+                      ? <img src={n.actorAvatar} alt="" className="w-11 h-11 rounded-full object-cover" />
+                      : <div className={`w-11 h-11 rounded-full flex items-center justify-center ${cfg.color}`}><Icon className="w-5 h-5" /></div>}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm text-[var(--ds-text-primary)] leading-snug">
+                      {n.actorName && <span className="font-semibold">{n.actorName} </span>}
+                      {n.message}
+                    </p>
+                    <p className="text-xs text-[var(--ds-text-tertiary)] mt-1">{timeAgo(n.createdAt)}</p>
+                    {n.actionUrl && <Link href={n.actionUrl} className="text-xs text-[var(--ds-brand)] hover:underline mt-1 inline-block">View →</Link>}
+                  </div>
+                  <div className="flex gap-1 flex-shrink-0">
+                    {!n.isRead && (
+                      <button onClick={() => markRead(n._id)} className="p-1.5 rounded-lg text-[var(--ds-brand)] hover:bg-[var(--ds-brand-muted)] transition-colors"><Check className="w-4 h-4" /></button>
+                    )}
+                    <button onClick={() => del(n._id)} className="p-1.5 rounded-lg text-[var(--ds-text-tertiary)] hover:text-[var(--ds-danger)] hover:bg-red-50 dark:hover:bg-red-950 transition-colors"><Trash2 className="w-4 h-4" /></button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
-    </div>
+    </NavbarLayout>
   );
 }
